@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "1.0.0",
+  "flavor": "debian-slim",
+  "minTierMb": 250,
+  "estimatedBaseMiB": 78,
+  "dnisRepoHost": "deb.debian.dnis",
+  "upstreamMirrorFallback": "https://deb.debian.org/debian",
+  "repoConfigPath": "/etc/apt/sources.list",
+  "repoConfigLines": [
+    "deb http://deb.debian.dnis/debian bookworm main",
+    "deb http://deb.debian.dnis/debian bookworm-updates main"
+  ],
+  "supportedWebStacks": [
+    "none",
+    "nginx",
+    "apache"
+  ],
+  "supportedMailStacks": [
+    "none",
+    "light-mail",
+    "full-mail"
+  ],
+  "verificationKeyring": "/usr/share/keyrings/debian-archive-keyring.gpg",
+  "hardening": {
+    "timezone": "UTC",
+    "resolver": "100.64.0.53",
+    "serverTokens": "off"
+  }
+}

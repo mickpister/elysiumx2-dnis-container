@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0.0",
+  "name": "busybox-bootstrap",
+  "stage": "phase-1.5",
+  "estimatedSizeMiB": 3.2,
+  "components": [
+    "busybox-static",
+    "dropbear-ssh-keyonly",
+    "dnis-pow-helper"
+  ],
+  "resolver": "100.64.0.53",
+  "sshBind": "127.0.0.1:2222",
+  "passwordAuth": false,
+  "hostFirewallTouched": false,
+  "signatureScheme": "ElysiumX2-Hybrid-Ed25519-MLDSA65"
+}

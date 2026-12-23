@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "1.0.0",
+  "flavor": "alpine",
+  "minTierMb": 150,
+  "estimatedBaseMiB": 8,
+  "dnisRepoHost": "apk.alpine.dnis",
+  "upstreamMirrorFallback": "https://dl-cdn.alpinelinux.org/alpine/latest-stable",
+  "repoConfigPath": "/etc/apk/repositories",
+  "repoConfigLines": [
+    "http://apk.alpine.dnis/v3.21/main",
+    "http://apk.alpine.dnis/v3.21/community"
+  ],
+  "supportedWebStacks": [
+    "none",
+    "nginx",
+    "apache"
+  ],
+  "supportedMailStacks": [
+    "none",
+    "light-mail",
+    "full-mail"
+  ],
+  "verificationKeyring": "/etc/apk/keys",
+  "hardening": {
+    "timezone": "UTC",
+    "resolver": "100.64.0.53",
+    "serverTokens": "off"
+  }
+}

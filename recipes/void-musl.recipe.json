@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "1.0.0",
+  "flavor": "void-musl",
+  "minTierMb": 150,
+  "estimatedBaseMiB": 35,
+  "dnisRepoHost": "repo-default.voidlinux.dnis",
+  "upstreamMirrorFallback": "https://repo-default.voidlinux.org/current/musl",
+  "repoConfigPath": "/etc/xbps.d/00-repository-main.conf",
+  "repoConfigLines": [
+    "repository=http://repo-default.voidlinux.dnis/current/musl"
+  ],
+  "supportedWebStacks": [
+    "none",
+    "nginx",
+    "apache"
+  ],
+  "supportedMailStacks": [
+    "none",
+    "light-mail",
+    "full-mail"
+  ],
+  "verificationKeyring": "/var/db/xbps/keys",
+  "hardening": {
+    "timezone": "UTC",
+    "resolver": "100.64.0.53",
+    "serverTokens": "off"
+  }
+}

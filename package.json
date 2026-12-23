@@ -1,0 +1,53 @@
+{
+  "name": "@elysiumx2/dnis-container",
+  "version": "1.0.0",
+  "description": "ElysiumX² Distributed Network Identity System (DNIS), Internal High-Level ZK-TLS, Bidirectional IP-Free Virtual Bridge, and Containerization Hypervisor Engine",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    },
+    "./browser-sdk": {
+      "import": "./dist/browser-sdk/index.js",
+      "types": "./dist/browser-sdk/index.d.ts"
+    }
+  },
+  "bin": {
+    "dnisctl": "./dist/cli/dnisctl.js",
+    "dnis-termux": "./dist/cli/dnis-termux.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dnisctl": "node dist/cli/dnisctl.js",
+    "dnis-termux": "node dist/cli/dnis-termux.js"
+  },
+  "keywords": [
+    "elysiumx2",
+    "dnis",
+    "zero-knowledge",
+    "zk-tls",
+    "garlic-routing",
+    "gossip-protocol",
+    "post-quantum-cryptography",
+    "containerization",
+    "busybox",
+    "termux-ssh",
+    "gopher-relay",
+    "ip-free-networking"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

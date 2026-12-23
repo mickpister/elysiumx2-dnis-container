@@ -1,0 +1,102 @@
+# ElysiumX² DNIS & Containerization Engine (`elysiumx2-dnis-container`)
+
+**ElysiumX² DNIS Container** is an open-source, IP-free **zero-knowledge containerization**, **distributed network identity system (DNIS)**, **internal High-Level ZK-TLS**, **intermittent garlic routing**, **gossip protocol**, **post-quantum hybrid cryptography**, **dual-matched 8×32-bit PCHMessageStart**, **sparse Merkle epoch rollup**, **100%-DNIS Gopher relay**, **elysium-irc decentralized chat**, **sealed store-and-forward mail**, **bidirectional virtual network bridge**, **BusyBox Proof-of-Work bootstrap**, **localhost key-only SSH multiplexer**, **Termux mobile SSH**, **signed Linux container recipes**, **3-tier repository cascade**, and **zero-leak self-test** engine for sovereign self-hosting across **Alpine**, **Void musl**, **Debian Slim**, **Ubuntu Minimal**, and **Devuan Slim**.
+
+---
+
+## Key Architectural Highlights
+
+- **Pure Distributed Address Network IDs (`<label>.<14-char-base58>`):** Sovereign addresses derived deterministically from 512-bit `SHA512²` identity commitments (`IC_container`) — no external certificate authorities and no external top-level domain dependencies.
+- **Internal High-Level ZK-TLS Padlock (`src/crypto/zk-tls.ts`):** ECDSA P-384 + Ed25519/ML-DSA-65 hybrid leaf certificates bound to `IC_container`, dual-matched PCH, and a settled ZK Acceptance Proof — verified natively by ElysiumX² browsers for **Green / Amber / Red** padlock status (100% additive alongside existing ElysiumX² PQC overlay and Certbot lock tiers).
+- **Redundant Dual-Matched 8×32-bit `PCHMessageStart` (`src/crypto/pch-magic.ts`):** Constant-time `M1–M7` verification requiring both `PCH_GLOBAL` and `SHA512²` `PCH_NAME` plus `PCH_LITERAL` and `DUAL_BIND` simultaneously, with Public Swarm and Private Swarm Mode isolation.
+- **Intermittent Garlic + Gossip + 100%-DNIS Gopher Relay (`src/transport/`):** 2+2 default (3+3 optional) ChaCha20-Poly1305 + X25519/ML-KEM-768 onion routing, 1/4/16 KiB padded records, 1,024-byte cells, daily-rotating encrypted LeaseSets, HTTP `Range`/`If-Range` resume, 6-peer gossip mesh, `elysium-irc://` bounded ring buffers, 3-of-5 bonded mail, and a zero-IP `gopher://` relay.
+- **Bidirectional IP-Free Virtual Bridge (`src/bridge/`):** Synthetic `100.64.0.0/10` + `fd00:dnis::/48` virtual IPs, `100.64.0.53` local resolver, RAM-only 512-bit IC-pinned translation table, fail-closed drops on raw public/LAN IPs, **zero host `iptables`/`nftables`/`ufw` edits**, and a preformatted 3-tier repo cascade (**Swarm Mirror → Swarm Repo Gateway → flagged Solo Bootstrap Mode**).
+- **One-Click Auto-Build & 150 / 250 / 500 MB Tiers (`src/container/`, `recipes/`, `scripts/`):** Phase 0 BHC → Phase 1 Bridge Seal → Phase 1.5 ~2–4 MB BusyBox PoW & ZK-TLS → Phase 2 `elysium-install` → Phase 3 3-Step Zero-Leak & Discoverability Gate (`L1–L17` + peer quorum + remote loopback + 6 negative single-bit-flip tests).
+- **Localhost SSH & Termux (`src/bridge/localhost-ssh.ts`, `src/cli/dnis-termux.ts`):** Strict `127.0.0.1:2222+` key-only SSH multiplexer, Container Name Cards, and Termux `ProxyCommand` scripts.
+
+---
+
+## Quick Start
+
+```bash
+# 1. Install dependencies
+npm install
+
+# 2. Typecheck, build, and run the automated test suite
+npm run typecheck
+npm run build
+npm test
+
+# 3. Run One-Click Auto-Build via CLI
+node dist/cli/dnisctl.js autobuild mynode 250 debian-slim nginx light-mail
+
+# 4. Dry-run deterministic flavor installer
+DRY_RUN=1 ./scripts/elysium-install.sh alpine nginx none
+```
+
+---
+
+## Browser Connector SDK (Phase 2 — macOS, Windows, Android, iOS)
+
+Import `@elysiumx2/dnis-container/browser-sdk` (or `src/browser-sdk/index.ts`) to integrate native distributed-ID padlock verification, Browser Handshake Certificate minting, and the Auto-Build Hypervisor Terminal across all four ElysiumX² browser platforms:
+
+```ts
+import {
+  mintBrowserHandshake,
+  launchAutoBuildTerminal,
+  verifyDistributedPadlock,
+  EpochRollupEngine
+} from "@elysiumx2/dnis-container/browser-sdk";
+
+const bhcBundle = mintBrowserHandshake();
+const rollup = new EpochRollupEngine();
+
+const container = launchAutoBuildTerminal(
+  {
+    label: "johnsmith",
+    tierMb: 250,
+    flavor: "debian-slim",
+    webStack: "nginx",
+    mailStack: "light-mail",
+    bhcBundle
+  },
+  rollup
+);
+
+const padlock = verifyDistributedPadlock({
+  address: `https://${container.distributedId}/`,
+  certificate: container.zkTlsCertificate,
+  rollup
+});
+
+console.log(padlock.lockState); // "green"
+```
+
+---
+
+## Documentation & 25-Chapter Wiki
+
+- **[Wiki Home (25 Chapters)](docs/wiki/Home.md)** — Full architectural, cryptographic, transport, bridge, containerization, and operations guide.
+- **[110-Question Practical Q&A Index](docs/wiki/QA-Index-110.md)** — Fast answers across every layer of the stack.
+
+---
+
+## Repository Layout
+
+```text
+src/
+  crypto/        # primitives, dual-matched PCHMessageStart, BHC/BusyBox PoW, Epoch Rollup, High-Level ZK-TLS
+  transport/     # 2+2/3+3 garlic routing, 6-peer gossip/IRC/mail, 100%-DNIS ZK gopher:// relay
+  bridge/        # bidirectional synthetic-IP virtual bridge, 3-tier repo cascade, localhost SSH multiplexer
+  container/     # 150/250/500 MB tier validator, Phase 0-3 Auto-Build, 3-step L1-L17 self-test gate
+  browser-sdk/   # zero-dependency connector SDK for macOS, Windows, Android, iOS browsers
+  cli/           # dnisctl & dnis-termux CLIs
+recipes/         # signed-format deterministic recipes for BusyBox + 5 Linux flavors
+scripts/         # executable BusyBox PoW, elysium-install, Termux SSH, and 5 flavor provisioners
+docs/wiki/       # 25-chapter Wiki + 110-Q&A index
+tests/           # vitest unit & integration test suites
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

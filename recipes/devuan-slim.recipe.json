@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "1.0.0",
+  "flavor": "devuan-slim",
+  "minTierMb": 250,
+  "estimatedBaseMiB": 76,
+  "dnisRepoHost": "deb.devuan.dnis",
+  "upstreamMirrorFallback": "https://deb.devuan.org/merged",
+  "repoConfigPath": "/etc/apt/sources.list",
+  "repoConfigLines": [
+    "deb http://deb.devuan.dnis/merged daedalus main",
+    "deb http://deb.devuan.dnis/merged daedalus-updates main"
+  ],
+  "supportedWebStacks": [
+    "none",
+    "nginx",
+    "apache"
+  ],
+  "supportedMailStacks": [
+    "none",
+    "light-mail",
+    "full-mail"
+  ],
+  "verificationKeyring": "/usr/share/keyrings/devuan-archive-keyring.gpg",
+  "hardening": {
+    "timezone": "UTC",
+    "resolver": "100.64.0.53",
+    "serverTokens": "off"
+  }
+}
