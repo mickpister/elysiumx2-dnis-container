@@ -1,6 +1,6 @@
 # 08 — Intermittent Garlic Routing (2+2 / 3+3 Hops)
 
-`src/transport/garlic.ts` implements multi-hop onion-encrypted garlic clove routing engineered specifically for intermittent P2P connections.
+`src/transport/garlic.ts` implements multi-hop layered garlic clove routing engineered specifically for intermittent P2P connections.
 
 ## Cryptographic & Framing Details
 - **Hop Profiles:** Default **2+2 hops** (4 total hops) for balanced latency and privacy; optional **3+3 hops** (6 total hops) for high-sensitivity workloads.
