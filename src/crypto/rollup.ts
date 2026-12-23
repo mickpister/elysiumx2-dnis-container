@@ -6,6 +6,7 @@ import type {
 } from "./identity-ceremony.js";
 import { verifyBusyBoxPowCeremony, verifyOwnerDelegation } from "./identity-ceremony.js";
 import { PUBLIC_SWARM_CONFIG, type SwarmConfig } from "./pch-magic.js";
+import { deriveSwarmGenesisAnchor, GENESIS_STATEMENT, type GenesisAnchorBundle } from "./genesis.js";
 
 export const EPOCH_DURATION_MS = 10 * 60 * 1000; // 10-minute epochs
 
@@ -46,6 +47,8 @@ export interface ZkAcceptanceProof {
 
 export interface EpochHeader {
   epochNumber: number;
+  /** Immutable Leaf 0 Merkle Genesis Root = SHA-256(GENESIS_ANCHOR) */
+  genesisLeaf0Hex: string;
   prevEpochRootHex: string;
   stateRootHex: string;
   recursiveAccumulatorHex: string;
@@ -97,9 +100,11 @@ export function verifyMerklePath(
  */
 export class EpochRollupEngine {
   private readonly swarm: SwarmConfig;
+  private readonly genesisBundle: GenesisAnchorBundle;
+  private readonly merkleGenesisLeaf0: Buffer;
   private currentEpochNumber = 1;
-  private prevEpochRootHex = "0".repeat(64);
-  private recursiveAccumulatorHex = sha3_256("ElysiumX2/Rollup/Genesis/v1").toString("hex");
+  private prevEpochRootHex: string;
+  private recursiveAccumulatorHex: string;
   private pendingOps: RollupOperation[] = [];
   private readonly settledEpochs = new Map<number, EpochHeader>();
   private readonly latestProofByIc = new Map<string, ZkAcceptanceProof>();
@@ -109,6 +114,14 @@ export class EpochRollupEngine {
 
   constructor(swarm: SwarmConfig = PUBLIC_SWARM_CONFIG) {
     this.swarm = swarm;
+    this.genesisBundle = deriveSwarmGenesisAnchor(swarm, GENESIS_STATEMENT);
+    this.merkleGenesisLeaf0 = Buffer.from(this.genesisBundle.merkleGenesisRootHex, "hex");
+    this.prevEpochRootHex = this.genesisBundle.merkleGenesisRootHex;
+    this.recursiveAccumulatorHex = this.genesisBundle.genesisAnchorHex;
+  }
+
+  public getGenesisAnchor(): GenesisAnchorBundle {
+    return this.genesisBundle;
   }
 
   public isFrozen(icFingerprintHex: string): boolean {
@@ -211,10 +224,13 @@ export class EpochRollupEngine {
     this.pendingOps = [];
     const settledAt = Date.now();
 
-    const leaves =
-      ops.length > 0
+    // Leaf 0 is ALWAYS the immutable Dec 23, 2026 MERKLE_GENESIS_ROOT = SHA-256(GENESIS_ANCHOR)
+    const leaves = [
+      this.merkleGenesisLeaf0,
+      ...(ops.length > 0
         ? ops.map((op) => hashLeaf(op))
-        : [sha3_256(`ElysiumX2/Rollup/EmptyEpoch/${this.currentEpochNumber}`)];
+        : [sha3_256(`ElysiumX2/Rollup/EmptyEpoch/${this.currentEpochNumber}`)])
+    ];
 
     // Build complete binary Merkle tree levels
     const levels: Buffer[][] = [leaves];
@@ -241,6 +257,7 @@ export class EpochRollupEngine {
 
     const header: EpochHeader = {
       epochNumber: this.currentEpochNumber,
+      genesisLeaf0Hex: this.genesisBundle.merkleGenesisRootHex,
       prevEpochRootHex: this.prevEpochRootHex,
       stateRootHex,
       recursiveAccumulatorHex,
@@ -249,11 +266,13 @@ export class EpochRollupEngine {
     };
 
     // Generate Merkle inclusion path & Fiat-Shamir ZK Acceptance Proof for each operation
+    // Note: Leaf 0 is MERKLE_GENESIS_ROOT, so operations start at leaf index (idx + 1).
     for (let idx = 0; idx < ops.length; idx++) {
       const op = ops[idx]!;
-      const leafHashHex = leaves[idx]!.toString("hex");
+      const leafIdx = idx + 1;
+      const leafHashHex = leaves[leafIdx]!.toString("hex");
       const merklePath: MerkleProofStep[] = [];
-      let cursor = idx;
+      let cursor = leafIdx;
       for (let lvl = 0; lvl < levels.length - 1; lvl++) {
         const nodes = levels[lvl]!;
         const isRight = cursor % 2 === 1;

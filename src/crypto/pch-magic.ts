@@ -1,12 +1,16 @@
+import { createHash } from "node:crypto";
 import {
   constantTimeEqual,
   domainHash,
   lp16,
   sha3_256,
+  sha512,
   sha512Squared
 } from "./primitives.js";
 
 export const PCH_SEED = "ElysiumX2/DNIS/PCHMessageStart/v1";
+export const PCH_GENESIS_STATEMENT =
+  "The Times 23/Dec/2026 UK's tech and law sectors boom on AI — while cutting 34,000 jobs";
 
 export type DnisNamespace =
   | "dnis-web"
@@ -70,6 +74,10 @@ export interface DualMatchBundle {
   pchGlobalWords: number[];
   /** 8 uint32 words of PCH_NAME for readable inspection/config display. */
   pchNameWords: number[];
+  /** 64-byte SHA-512(SHA-512(SHA-512(PCH_GLOBAL) || UTF8(GENESIS_STATEMENT))) anchor. */
+  genesisAnchorHex: string;
+  /** 32-byte SHA-256(GENESIS_ANCHOR) Merkle Leaf 0 root. */
+  merkleGenesisRootHex: string;
 }
 
 export interface DnisDualFrame {
@@ -229,6 +237,10 @@ export function computeDualMatchBundle(
     icFingerprint
   );
 
+  const h1 = sha512(pchGlobal);
+  const genesisAnchor = sha512Squared(Buffer.concat([h1, Buffer.from(PCH_GENESIS_STATEMENT, "utf8")]));
+  const merkleGenesisRoot = createHash("sha256").update(genesisAnchor).digest();
+
   return {
     pchGlobal,
     pchName,
@@ -236,7 +248,9 @@ export function computeDualMatchBundle(
     dualBind,
     configDigest,
     pchGlobalWords: bufferToU32Words(pchGlobal),
-    pchNameWords: bufferToU32Words(pchName)
+    pchNameWords: bufferToU32Words(pchName),
+    genesisAnchorHex: genesisAnchor.toString("hex"),
+    merkleGenesisRootHex: merkleGenesisRoot.toString("hex")
   };
 }
 
