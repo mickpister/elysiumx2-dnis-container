@@ -103,3 +103,26 @@ tests/           # vitest unit & integration test suites
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+---
+
+## Live DNIS Site Gateway (`dnis-serve`) & Containerization Verification
+
+`dnis-serve` (also `dnis-termux serve`) runs the local browser gateway on **127.0.0.1:17777** and the garlic/gossip peer listener on **17778**.
+
+```bash
+npm run build
+node dist/cli/dnis-serve.js --label mynode --state-dir ~/.elysiumx2-dnis/mynode \
+  --peer http://peer-host:17778 --zk-discoverable 1
+# Open in the browser: http://127.0.0.1:17777/dnis/<label>.<nodeId>/
+```
+
+- **Canonical ceremony identity:** at startup the daemon reads `container-params.json` from the state dir (CLI flags and env override it). When the wizard supplies `--distributed-id` / `container-params.json`, the daemon advertises exactly that browser canonical `<label>.<nodeId>`. If a ceremony keypair (`ceremony-keypair.json`, `container-keypair.json`, `ceremony-bundle.json`, or `--ceremony-keys <file>`) is present, the daemon signs as the ceremony key; otherwise it publishes a signed canonical binding. Remote devices resolve and verify the same address (no local-only alias).
+- **Registration token & hybrid handshake:** a signed container registration token binds the container instance to `<label>.<nodeId>` and its sub-protocol slots (`site`, `irc`, `gopher`). Garlic cloves use real **ML-KEM-768 + X25519** hybrid encapsulation (Node 24 native ML-KEM) plus Ed25519/ML-DSA-65 hybrid signatures.
+- **Verification endpoints (gateway 17777):** `GET /health` and `GET /api/verify-registration` report `registered`, `handshakeMode`, `canonicalAddress`, `registrationTokenFingerprint`, `subProtocols`, `zkDiscoverable`, `zkLivenessVerified`. `GET /api/gossip-ping?address=<label.id>` performs an internal DNIS gossip ping (`POST /dnis-peer/ping` on the peer port) that verifies the node's ZK liveness proof, registration token binding and IP Replacement Table reachability.
+- **Zero-Knowledge liveness gossip:** every signed LeaseSet carries a short-lived, epoch-bound Schnorr/Fiat-Shamir ZK liveness proof (Ed25519 + SHA3-512) bound to the epoch, `GENESIS_ANCHOR_HEX`, the node public commitment and the canonical address. Peers update the **IP Replacement Table** (`GET /api/ip-replacement-table`) only after lease signature, identity binding and ZK liveness verification succeed.
+- **Approve Network Discoverability over Zero-Knowledge:** `DNIS_ZK_DISCOVERABLE=1|0`, `--zk-discoverable 1|0`, or `POST /api/discoverability` `{ "approved": true|false }`. When not approved, the node stays local / direct-invite only and relays do not propagate it network-wide.
+- **Peer discovery without intermediaries:** `--peer` / `DNIS_PEERS` (comma-separated), signed invite cards `dnis-peer://<host:port>/?address=<label.id>` (`POST /api/peer-card`), and optional LAN UDP multicast discovery (`--lan-discovery` or `DNIS_LAN_DISCOVERY=1`). Bidirectional peer exchange includes each node's advertised endpoint (`--advertise-endpoint` / `DNIS_ADVERTISE_ENDPOINT`). Expired cached leases are refreshed through gossip and retried once before `502`.
+- **Sub-protocol slots:** `POST /api/register-service` `{ "service": "irc", "endpoint": "http://127.0.0.1:17780" }` (or `--irc-endpoint`) registers a local isolated IRC container; it is propagated in the LeaseSet and reachable at `/dnis-irc/<label.id>/...`.
+- **View-only default network page:** if `www/` has no `index.html`, `GET /dnis/<label.id>/` serves a strictly view-only (read-only CSP, no forms, no scripts, non-GET rejected with 405) Apache-style page showing the verified Network ID, ZK liveness, registration, hybrid handshake, active sub-protocols and peer count. Custom sites get root-relative `href`/`src`/`action` links rewritten under `/dnis/<label.id>/`.
+- **Termux ProxyCommand:** `dnis-termux proxy [--port 2222]` is a real stdio-to-`127.0.0.1:<port>` TCP bridge.

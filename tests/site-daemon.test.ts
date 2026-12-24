@@ -80,7 +80,8 @@ describe("DNIS Site-Serving & Garlic/Gossip Peer-Transport Daemon", () => {
       gatewayPort: 0,
       peerPort: 0,
       peerBind: "127.0.0.1",
-      gossipIntervalMs: 0
+      gossipIntervalMs: 0,
+      autoSeedStarter: true
     });
     cleanups.push(async () => {
       await daemon.stop();
@@ -171,7 +172,8 @@ describe("DNIS Site-Serving & Garlic/Gossip Peer-Transport Daemon", () => {
       gatewayPort: 0,
       peerPort: 0,
       peerBind: "127.0.0.1",
-      gossipIntervalMs: 0
+      gossipIntervalMs: 0,
+      autoSeedStarter: true
     });
     cleanups.push(async () => {
       await daemon.stop();
@@ -205,7 +207,8 @@ describe("DNIS Site-Serving & Garlic/Gossip Peer-Transport Daemon", () => {
       gatewayPort: 0,
       peerPort: 0,
       peerBind: "127.0.0.1",
-      gossipIntervalMs: 0
+      gossipIntervalMs: 0,
+      autoSeedStarter: true
     });
     cleanups.push(async () => {
       await daemonA.stop();
@@ -223,7 +226,8 @@ describe("DNIS Site-Serving & Garlic/Gossip Peer-Transport Daemon", () => {
       peerPort: 0,
       peerBind: "127.0.0.1",
       peers: [daemonA.peerEndpointUrl],
-      gossipIntervalMs: 0
+      gossipIntervalMs: 0,
+      autoSeedStarter: true
     });
     cleanups.push(async () => {
       await daemonB.stop();
@@ -284,7 +288,8 @@ describe("DNIS Site-Serving & Garlic/Gossip Peer-Transport Daemon", () => {
       gatewayPort: 0,
       peerPort: 0,
       peerBind: "127.0.0.1",
-      gossipIntervalMs: 0
+      gossipIntervalMs: 0,
+      autoSeedStarter: true
     });
     cleanups.push(() => victimDaemon.stop());
     const validLeaseDir = victimDaemon.buildLeaseDirectory();
@@ -377,7 +382,8 @@ describe("DNIS Site-Serving & Garlic/Gossip Peer-Transport Daemon", () => {
       peerPort: 0,
       peerBind: "127.0.0.1",
       peers: [`http://127.0.0.1:${roguePort}`],
-      gossipIntervalMs: 0
+      gossipIntervalMs: 0,
+      autoSeedStarter: true
     });
     cleanups.push(() => clientDaemon.stop());
     await clientDaemon.start();

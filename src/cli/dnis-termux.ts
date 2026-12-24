@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { LocalhostSshMultiplexer } from "../bridge/localhost-ssh.js";
 import { runServeCli } from "../transport/site-daemon.js";
+import { runStdioTcpBridge } from "./termux-proxy.js";
 
 const [, , cmd, ...args] = process.argv;
 
@@ -11,7 +12,9 @@ if (cmd === "ssh-config") {
   const binding = mux.allocateBinding({ handle, distributedId, homeDir: "$HOME" });
   console.log(mux.renderSshConfig(binding));
 } else if (cmd === "proxy") {
-  console.log("ElysiumX² Termux DNIS ProxyCommand ready (stdio bridge to local DNIS garlic socket).");
+  runStdioTcpBridge(args).then((code) => {
+    process.exitCode = code;
+  });
 } else if (cmd === "serve") {
   runServeCli(args).catch((err) => {
     console.error("[dnis-termux serve] Fatal error:", err instanceof Error ? err.message : String(err));
@@ -32,6 +35,13 @@ Usage:
     --gateway-port <port>       Localhost browser gateway port (default: 17777)
     --peer-port <port>          Garlic/gossip peer transport port (default: 17778)
     --peer-bind <ip>            Peer listener bind address (default: 0.0.0.0)
-    --peer <url>                Bootstrap peer endpoint (repeatable)
+    --peer <url>                Bootstrap peer endpoint (repeatable, or dnis-peer:// invite card)
+    --zk-discoverable <1|0>     Approve Network Discoverability over Zero-Knowledge (default: 1)
+    --ceremony-keys <file>      Ceremony container keypair JSON (canonical <label>.<nodeId> identity)
+    --advertise-endpoint <url>  Reachable peer endpoint advertised in bidirectional PEX gossip
+    --lan-discovery             Enable LAN UDP multicast peer discovery
+    --irc-endpoint <url>        Local isolated IRC container endpoint (e.g. http://127.0.0.1:17780)
+
+  dnis-termux proxy [--port <port>]                     stdio <-> 127.0.0.1:<port> TCP bridge (default port 2222)
 `);
 }

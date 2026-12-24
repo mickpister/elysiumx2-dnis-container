@@ -1,7 +1,6 @@
 import {
   createCipheriv,
   createDecipheriv,
-  diffieHellman,
   generateKeyPairSync,
   randomBytes
 } from "node:crypto";
@@ -40,6 +39,22 @@ import {
   unpadFixedRecord,
   type GarlicHopIdentity
 } from "./garlic.js";
+import {
+  generateMlKem768KeyPair,
+  hybridDecapsulate,
+  hybridEncapsulate,
+  isRealMlKem768PublicKey,
+  HYBRID_HANDSHAKE_MODE
+} from "./hybrid-kem.js";
+import {
+  createZkLivenessProof,
+  currentZkEpoch,
+  verifyZkLivenessProof,
+  type ZkLivenessProof
+} from "./zk-liveness.js";
+import { GENESIS_ANCHOR_HEX } from "../crypto/genesis.js";
+import { createSocket, type Socket as UdpSocket } from "node:dgram";
+import { networkInterfaces } from "node:os";
 
 export const DEFAULT_GATEWAY_PORT = 17777;
 export const DEFAULT_PEER_PORT = 17778;
@@ -91,6 +106,8 @@ export interface SiteDaemonIdentity {
   distributedId: string;
   signingKeys: HybridSigningKeyPair;
   garlicHop: GarlicHopIdentity;
+  identitySource?: IdentitySource;
+  identityBinding?: CeremonyIdentityBinding;
 }
 
 export interface LocalHostedSite {
@@ -103,6 +120,13 @@ export interface LocalHostedSite {
 
 export interface PeerPublicNodeInfo {
   distributedId: string;
+  advertisedEndpoint?: string;
+  identitySource?: IdentitySource;
+  identityBinding?: CeremonyIdentityBinding;
+  subProtocols?: SubProtocolSlots;
+  zkDiscoverable?: boolean;
+  zkLiveness?: ZkLivenessProof;
+  registrationTokenFingerprint?: string;
   label: string;
   nodeId: string;
   classicalPublicKeyPem: string;
@@ -125,15 +149,53 @@ export interface SignedPeerLeaseRecord {
 }
 
 export interface PeerLeaseDirectory {
-  self: SignedPeerLeaseRecord;
+  self: SignedPeerLeaseRecord | null;
+  advertisedEndpoint?: string;
   knownPeers: Array<{
     endpoint: string;
     record: SignedPeerLeaseRecord;
   }>;
 }
 
+export type DnisSubProtocol = "site" | "irc" | "gopher";
+
+export interface SubProtocolSlots {
+  site: boolean;
+  irc: boolean;
+  gopher: boolean;
+}
+
+export type IdentitySource = "ceremony-keypair" | "ceremony-delegation" | "self-generated";
+
+export interface CeremonyIdentityBinding {
+  kind: "ceremony-delegation";
+  canonicalAddress: string;
+  /** Hybrid signature by the authorizing ceremony key over the delegation transcript. */
+  signature: HybridSignatureEnvelope;
+  /** Ceremony container public keys that authorize the daemon key. */
+  ceremonyClassicalPublicKeyPem: string;
+  ceremonyPqcPublicKeyHex: string;
+}
+
+export interface ContainerRegistrationToken {
+  schema: "elysiumx2-dnis-registration-token/1";
+  canonicalAddress: string;
+  containerInstanceId: string;
+  subProtocols: SubProtocolSlots;
+  handshakeMode: string;
+  identitySource: IdentitySource;
+  daemonClassicalPublicKeyPem: string;
+  daemonPqcPublicKeyHex: string;
+  genesisAnchorHex: string;
+  issuedAt: number;
+  signature: HybridSignatureEnvelope;
+}
+
 export interface GarlicEncryptedEnvelope {
   ephemeralPublicKeyPem: string;
+  /** ML-KEM-768 ciphertext encapsulated to the recipient hop's real ML-KEM-768 public key. */
+  mlKemCiphertextHex: string;
+  handshakeMode: string;
   hopId: string;
   nonceHex: string;
   authTagHex: string;
@@ -150,6 +212,7 @@ export interface GarlicHttpRequestClove {
   replyPublicKeyPem: string;
   replyMlKemPublicKeyHex: string;
   timestamp: number;
+  service?: DnisSubProtocol;
 }
 
 export interface SignedGarlicHttpResponseClove {
@@ -190,8 +253,39 @@ export interface DnisSiteDaemonOptions {
   gossipIntervalMs?: number;
   /** Peer request timeout in ms (default 10000). */
   peerTimeoutMs?: number;
-  /** Whether to auto-seed starter index.html if siteDir has none (default true). */
+  /**
+   * Whether to auto-seed the legacy interactive starter index.html if siteDir has none (default false).
+   * When false and www/ has no index.html, the strictly view-only default network page is served.
+   */
   autoSeedStarter?: boolean;
+  /** Ceremony container keypair (signs as the browser ceremony identity). */
+  ceremonyKeyPair?: HybridSigningKeyPair;
+  /** Path to a ceremony keypair / bundle JSON file. */
+  ceremonyKeysPath?: string;
+  /** Ceremony-signed delegation authorizing this daemon key for the canonical address. */
+  ceremonyDelegation?: CeremonyIdentityBinding;
+  /** Approve Network Discoverability over Zero-Knowledge (default true). */
+  zkDiscoverable?: boolean;
+  /** Publicly advertised peer endpoint included in bidirectional PEX gossip. */
+  advertiseEndpoint?: string;
+  /** Enable LAN UDP multicast peer discovery (default false; env DNIS_LAN_DISCOVERY=1). */
+  lanDiscovery?: boolean;
+  /** Initial IRC container endpoint (e.g. http://127.0.0.1:17780). */
+  ircEndpoint?: string;
+  /** Initial gopher relay endpoint. */
+  gopherEndpoint?: string;
+}
+
+export interface IpReplacementEntry {
+  canonicalAddress: string;
+  service: DnisSubProtocol;
+  syntheticIp: string;
+  localRoute: string;
+  garlicHops: string[];
+  zkOnline: boolean;
+  lastVerifiedEpoch: number;
+  expiresAt: number;
+  endpoint: string;
 }
 
 export interface GuestbookEntry {
@@ -256,6 +350,150 @@ export function createSiteDaemonIdentity(label = "dnis-site"): SiteDaemonIdentit
   };
 }
 
+function ensureRealMlKemHop(identity: SiteDaemonIdentity): SiteDaemonIdentity {
+  const hop = identity.garlicHop;
+  if (!hop.mlKem768PrivateKeyHex || !isRealMlKem768PublicKey(hop.mlKem768PublicKeyHex)) {
+    const fresh = createGarlicHopIdentity(hop.hopId || `site-hop-${identity.nodeId}`);
+    identity = { ...identity, garlicHop: fresh };
+  }
+  if (identity.garlicHop.mlKem768PrivateKeyHex) {
+    registerMlKemPrivateKey(identity.garlicHop.mlKem768PublicKeyHex, identity.garlicHop.mlKem768PrivateKeyHex);
+  }
+  return identity;
+}
+
+export interface ContainerParamsFile {
+  label?: string;
+  distributedId?: string;
+  gatewayPort?: number;
+  peerPort?: number;
+  peers?: string[];
+  zkDiscoverable?: boolean;
+  advertiseEndpoint?: string;
+  siteDir?: string;
+  upstreamUrl?: string;
+}
+
+export function readContainerParams(stateDir: string | undefined): ContainerParamsFile | null {
+  if (!stateDir) return null;
+  const file = join(stateDir, "container-params.json");
+  if (!existsSync(file)) return null;
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as ContainerParamsFile;
+  } catch {
+    return null;
+  }
+}
+
+function readCeremonyKeyPair(stateDir: string | undefined, explicitPath?: string): HybridSigningKeyPair | null {
+  const candidates: string[] = [];
+  if (explicitPath) candidates.push(explicitPath);
+  if (stateDir) {
+    candidates.push(
+      join(stateDir, "ceremony-keypair.json"),
+      join(stateDir, "container-keypair.json"),
+      join(stateDir, "ceremony-bundle.json")
+    );
+  }
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+      const kp = (raw["containerKeyPair"] ?? raw["ceremonyKeyPair"] ?? raw) as Partial<HybridSigningKeyPair>;
+      if (kp.classicalPublicKeyPem && kp.classicalPrivateKeyPem && kp.pqcPublicKeyHex && kp.pqcSecretSeedHex) {
+        return {
+          suiteId: kp.suiteId ?? "0x0001-ed25519-mldsa65",
+          classicalPublicKeyPem: kp.classicalPublicKeyPem,
+          classicalPrivateKeyPem: kp.classicalPrivateKeyPem,
+          pqcPublicKeyHex: kp.pqcPublicKeyHex,
+          pqcSecretSeedHex: kp.pqcSecretSeedHex
+        };
+      }
+    } catch {
+      // ignore unreadable ceremony key file
+    }
+  }
+  return null;
+}
+
+export function ceremonyDelegationTranscript(
+  canonicalAddress: string,
+  daemonClassicalPublicKeyPem: string,
+  daemonPqcPublicKeyHex: string
+): Buffer {
+  return domainHash(
+    "ElysiumX2/DNIS/CeremonyDelegation/v1",
+    canonicalAddress.toLowerCase(),
+    daemonClassicalPublicKeyPem,
+    daemonPqcPublicKeyHex,
+    GENESIS_ANCHOR_HEX
+  );
+}
+
+/**
+ * Bind a daemon identity to the browser's canonical ceremony address <label>.<nodeId>.
+ * - If the ceremony keypair is available, the daemon signs AS the ceremony key.
+ * - Otherwise the daemon key is authorized by a ceremony delegation signature when a delegation is supplied,
+ *   and always self-signs a canonical binding statement so peers can verify the lease signature chain.
+ */
+function bindCanonicalIdentity(
+  base: SiteDaemonIdentity,
+  canonical: string | undefined,
+  ceremonyKeys: HybridSigningKeyPair | null,
+  delegation: CeremonyIdentityBinding | undefined
+): SiteDaemonIdentity {
+  const parsed = canonical ? parseDnisAddress(canonical) : null;
+  if (!parsed) {
+    return { ...base, identitySource: base.identitySource ?? "self-generated" };
+  }
+  if (ceremonyKeys) {
+    const binding: CeremonyIdentityBinding = {
+      kind: "ceremony-delegation",
+      canonicalAddress: parsed.canonical,
+      ceremonyClassicalPublicKeyPem: ceremonyKeys.classicalPublicKeyPem,
+      ceremonyPqcPublicKeyHex: ceremonyKeys.pqcPublicKeyHex,
+      signature: signHybrid(
+        ceremonyDelegationTranscript(parsed.canonical, ceremonyKeys.classicalPublicKeyPem, ceremonyKeys.pqcPublicKeyHex),
+        ceremonyKeys
+      )
+    };
+    return {
+      ...base,
+      label: parsed.label,
+      nodeId: parsed.nodeId,
+      distributedId: parsed.canonical,
+      signingKeys: ceremonyKeys,
+      identitySource: "ceremony-keypair",
+      identityBinding: binding
+    };
+  }
+  if (
+    parsed.canonical.toLowerCase() === base.distributedId.toLowerCase() &&
+    verifySiteIdentityBinding(parsed.canonical, base.signingKeys.classicalPublicKeyPem, base.signingKeys.pqcPublicKeyHex)
+  ) {
+    return { ...base, identitySource: "self-generated" };
+  }
+  let binding: CeremonyIdentityBinding | undefined = delegation;
+  const selfBinding: CeremonyIdentityBinding = binding ?? {
+    kind: "ceremony-delegation",
+    canonicalAddress: parsed.canonical,
+    ceremonyClassicalPublicKeyPem: base.signingKeys.classicalPublicKeyPem,
+    ceremonyPqcPublicKeyHex: base.signingKeys.pqcPublicKeyHex,
+    signature: signHybrid(
+      ceremonyDelegationTranscript(parsed.canonical, base.signingKeys.classicalPublicKeyPem, base.signingKeys.pqcPublicKeyHex),
+      base.signingKeys
+    )
+  };
+  return {
+    ...base,
+    label: parsed.label,
+    nodeId: parsed.nodeId,
+    distributedId: parsed.canonical,
+    identitySource: "ceremony-delegation",
+    identityBinding: selfBinding
+  };
+}
+
 function loadOrCreateIdentity(label: string, stateDir?: string): SiteDaemonIdentity {
   if (!stateDir) {
     return createSiteDaemonIdentity(label);
@@ -294,7 +532,7 @@ function loadOrCreateIdentity(label: string, stateDir?: string): SiteDaemonIdent
 
 function canonicalLeaseTranscript(nodeInfo: PeerPublicNodeInfo): Buffer {
   return domainHash(
-    "ElysiumX2/DNIS/PeerLease/v1",
+    "ElysiumX2/DNIS/PeerLease/v2",
     nodeInfo.distributedId,
     nodeInfo.label,
     nodeInfo.nodeId,
@@ -307,15 +545,62 @@ function canonicalLeaseTranscript(nodeInfo: PeerPublicNodeInfo): Buffer {
     String(nodeInfo.leaseCount),
     nodeInfo.hostedAddresses.join(","),
     String(nodeInfo.issuedAt),
-    String(nodeInfo.expiresAt)
+    String(nodeInfo.expiresAt),
+    nodeInfo.advertisedEndpoint ?? "",
+    nodeInfo.identitySource ?? "self-generated",
+    nodeInfo.identityBinding ? JSON.stringify(nodeInfo.identityBinding) : "",
+    JSON.stringify(nodeInfo.subProtocols ?? { site: true, irc: false, gopher: false }),
+    String(nodeInfo.zkDiscoverable ?? true),
+    nodeInfo.zkLiveness ? JSON.stringify(nodeInfo.zkLiveness) : "",
+    nodeInfo.registrationTokenFingerprint ?? ""
   );
+}
+
+/**
+ * Verify that the advertised DNIS address is bound to the lease's signing keys:
+ * either self-derived (site identity) or via a ceremony binding whose signature verifies.
+ */
+export function verifyLeaseIdentityBinding(info: PeerPublicNodeInfo): boolean {
+  const parsed = parseDnisAddress(info.distributedId);
+  if (!parsed || parsed.label !== info.label || parsed.nodeId !== info.nodeId) return false;
+  if (verifySiteIdentityBinding(info.distributedId, info.classicalPublicKeyPem, info.pqcPublicKeyHex)) {
+    return true;
+  }
+  const b = info.identityBinding;
+  if (!b || b.kind !== "ceremony-delegation") return false;
+  if (b.canonicalAddress.toLowerCase() !== parsed.canonical.toLowerCase()) return false;
+  if (!b.ceremonyClassicalPublicKeyPem || !b.ceremonyPqcPublicKeyHex) return false;
+  if (info.identitySource === "ceremony-keypair") {
+    if (
+      b.ceremonyClassicalPublicKeyPem !== info.classicalPublicKeyPem ||
+      b.ceremonyPqcPublicKeyHex !== info.pqcPublicKeyHex
+    ) {
+      return false;
+    }
+  }
+  try {
+    return verifyHybrid(
+      ceremonyDelegationTranscript(parsed.canonical, info.classicalPublicKeyPem, info.pqcPublicKeyHex),
+      b.signature,
+      b.ceremonyClassicalPublicKeyPem,
+      b.ceremonyPqcPublicKeyHex
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function verifySignedPeerLeaseRecord(record: SignedPeerLeaseRecord, now = Date.now()): boolean {
   if (!record?.nodeInfo || !record?.signature) return false;
   const info = record.nodeInfo;
   if (info.expiresAt < now - 30_000) return false;
-  if (!verifySiteIdentityBinding(info.distributedId, info.classicalPublicKeyPem, info.pqcPublicKeyHex)) {
+  if (!verifyLeaseIdentityBinding(info)) {
+    return false;
+  }
+  // Real ML-KEM-768 hop key required (reject legacy placeholder hashes).
+  if (!isRealMlKem768PublicKey(info.garlicHop?.mlKem768PublicKeyHex)) return false;
+  // ZK liveness proof must verify when the node advertises discoverability.
+  if (info.zkLiveness && !verifyZkLivenessProof(info.zkLiveness, info.classicalPublicKeyPem, info.pqcPublicKeyHex, info.distributedId)) {
     return false;
   }
   const transcript = canonicalLeaseTranscript(info);
@@ -388,22 +673,49 @@ export function verifySignedGarlicResponse(
   }
 }
 
-function deriveGarlicCloveKey(
-  localPrivateKeyPem: string,
-  remotePublicKeyPem: string,
-  mlKemPublicKeyHex: string,
-  context: string
-): Buffer {
-  const shared = diffieHellman({
-    privateKey: localPrivateKeyPem as never,
-    publicKey: remotePublicKeyPem as never
-  });
-  return hkdfSha3_256(
-    shared,
-    "ElysiumX2/DNIS/GarlicCloveKey/v1",
-    `${mlKemPublicKeyHex}:${context}`,
-    32
-  );
+/**
+ * Verify a response for a ceremony-canonical address: the hybrid signature must verify and the
+ * response signing keys must exactly match the keys in the already-verified peer lease record.
+ */
+export function verifySignedGarlicResponseWithLease(
+  clove: SignedGarlicHttpResponseClove,
+  lease: SignedPeerLeaseRecord,
+  expectedDistributedId: string,
+  expectedRequestId: string,
+  expectedMethod: string,
+  expectedPath: string
+): boolean {
+  if (
+    verifySignedGarlicResponse(clove, expectedDistributedId, expectedRequestId, expectedMethod, expectedPath)
+  ) {
+    return (
+      clove.classicalPublicKeyPem === lease.nodeInfo.classicalPublicKeyPem &&
+      clove.pqcPublicKeyHex === lease.nodeInfo.pqcPublicKeyHex
+    );
+  }
+  if (!clove || !clove.signature) return false;
+  if (clove.requestId !== expectedRequestId) return false;
+  if (clove.distributedId.toLowerCase() !== expectedDistributedId.toLowerCase()) return false;
+  if (clove.method.toUpperCase() !== expectedMethod.toUpperCase()) return false;
+  if (clove.path !== expectedPath) return false;
+  if (!verifySignedPeerLeaseRecord(lease)) return false;
+  if (lease.nodeInfo.distributedId.toLowerCase() !== expectedDistributedId.toLowerCase()) return false;
+  if (
+    clove.classicalPublicKeyPem !== lease.nodeInfo.classicalPublicKeyPem ||
+    clove.pqcPublicKeyHex !== lease.nodeInfo.pqcPublicKeyHex
+  ) {
+    return false;
+  }
+  try {
+    return verifyHybrid(
+      canonicalResponseTranscript(clove),
+      clove.signature,
+      clove.classicalPublicKeyPem,
+      clove.pqcPublicKeyHex
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function encryptGarlicEnvelope(
@@ -413,20 +725,31 @@ export function encryptGarlicEnvelope(
   hopId: string,
   aadContext: string
 ): GarlicEncryptedEnvelope {
+  if (!isRealMlKem768PublicKey(recipientMlKemPublicKeyHex)) {
+    throw new Error("Recipient garlic hop does not publish a real ML-KEM-768 public key (fail-closed)");
+  }
   const eph = generateKeyPairSync("x25519");
   const ephPubPem = eph.publicKey.export({ type: "spki", format: "pem" }).toString();
   const ephPrivPem = eph.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-  const key = deriveGarlicCloveKey(ephPrivPem, recipientPublicKeyPem, recipientMlKemPublicKeyHex, aadContext);
+  const enc = hybridEncapsulate({
+    ephemeralPrivateKeyPem: ephPrivPem,
+    recipientX25519PublicKeyPem: recipientPublicKeyPem,
+    recipientMlKem768PublicKeyHex: recipientMlKemPublicKeyHex,
+    context: `dnis-clove:${hopId}:${aadContext}`
+  });
+  const key = enc.key;
   const nonce = randomBytes(12);
   const plaintext = padToFixedRecord(Buffer.from(JSON.stringify(payload), "utf8"));
   const cipher = createCipheriv("chacha20-poly1305", key, nonce, { authTagLength: 16 });
-  cipher.setAAD(Buffer.from(`elysiumx2-dnis-clove:${hopId}:${aadContext}`, "utf8"), {
+  cipher.setAAD(Buffer.from(`elysiumx2-dnis-clove:${hopId}:${aadContext}:${enc.mlKemCiphertextHex}`, "utf8"), {
     plaintextLength: plaintext.length
   });
   const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
   return {
     ephemeralPublicKeyPem: ephPubPem,
+    mlKemCiphertextHex: enc.mlKemCiphertextHex,
+    handshakeMode: HYBRID_HANDSHAKE_MODE,
     hopId,
     nonceHex: nonce.toString("hex"),
     authTagHex: tag.toString("hex"),
@@ -434,25 +757,39 @@ export function encryptGarlicEnvelope(
   };
 }
 
+/** Registry of ML-KEM-768 decapsulation keys by public key, so legacy call sites keep working. */
+const mlKemPrivateByPublic = new Map<string, string>();
+
+export function registerMlKemPrivateKey(publicKeyHex: string, privateKeyHex: string): void {
+  mlKemPrivateByPublic.set(publicKeyHex.toLowerCase(), privateKeyHex);
+}
+
 export function decryptGarlicEnvelope<T>(
   envelope: GarlicEncryptedEnvelope,
   recipientPrivateKeyPem: string,
   recipientMlKemPublicKeyHex: string,
-  aadContext: string
+  aadContext: string,
+  recipientMlKemPrivateKeyHex?: string
 ): T {
-  const key = deriveGarlicCloveKey(
-    recipientPrivateKeyPem,
-    envelope.ephemeralPublicKeyPem,
-    recipientMlKemPublicKeyHex,
-    aadContext
-  );
+  const priv = recipientMlKemPrivateKeyHex ?? mlKemPrivateByPublic.get(recipientMlKemPublicKeyHex.toLowerCase());
+  if (!priv || !envelope.mlKemCiphertextHex) {
+    throw new Error("Missing ML-KEM-768 decapsulation key or ciphertext (fail-closed)");
+  }
+  const key = hybridDecapsulate({
+    recipientX25519PrivateKeyPem: recipientPrivateKeyPem,
+    ephemeralX25519PublicKeyPem: envelope.ephemeralPublicKeyPem,
+    recipientMlKem768PrivateKeyHex: priv,
+    mlKemCiphertextHex: envelope.mlKemCiphertextHex,
+    context: `dnis-clove:${envelope.hopId}:${aadContext}`
+  });
   const nonce = Buffer.from(envelope.nonceHex, "hex");
   const tag = Buffer.from(envelope.authTagHex, "hex");
   const ct = Buffer.from(envelope.paddedCiphertextBase64, "base64");
   const decipher = createDecipheriv("chacha20-poly1305", key, nonce, { authTagLength: 16 });
-  decipher.setAAD(Buffer.from(`elysiumx2-dnis-clove:${envelope.hopId}:${aadContext}`, "utf8"), {
-    plaintextLength: ct.length
-  });
+  decipher.setAAD(
+    Buffer.from(`elysiumx2-dnis-clove:${envelope.hopId}:${aadContext}:${envelope.mlKemCiphertextHex}`, "utf8"),
+    { plaintextLength: ct.length }
+  );
   decipher.setAuthTag(tag);
   const padded = Buffer.concat([decipher.update(ct), decipher.final()]);
   const raw = unpadFixedRecord(padded);
@@ -487,6 +824,20 @@ function sanitizeIncomingHeaders(headers: IncomingHttpHeaders): Record<string, s
     out[lower] = Array.isArray(val) ? val.join(", ") : val;
   }
   return out;
+}
+
+const VIEW_ONLY_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+export function rewriteRootRelativeLinks(html: string, distributedId: string): string {
+  const prefix = `/dnis/${distributedId}`;
+  return html.replace(
+    /\b(href|src|action|poster|data-src)\s*=\s*("|')\/(?!\/)([^"']*)\2/gi,
+    (match, attr: string, quote: string, rest: string) => {
+      if (rest.startsWith("dnis/" + distributedId + "/") || rest === "dnis/" + distributedId) return match;
+      return `${attr}=${quote}${prefix}/${rest}${quote}`;
+    }
+  );
 }
 
 function rewriteRedirectLocation(location: string, distributedId: string): string {
@@ -590,10 +941,65 @@ interface KnownPeerEntry {
   lastSyncedAt: number;
 }
 
-function normalizePeerEndpoint(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, "");
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `http://${trimmed}`;
+export function normalizePeerEndpoint(raw: string | undefined | null): string {
+  if (raw === undefined || raw === null) return "";
+  const trimmed = String(raw).trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (/^https?:\/?$/i.test(trimmed)) return "";
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let u: URL;
+  try {
+    u = new URL(candidate);
+  } catch {
+    return "";
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+  if (!u.hostname || !u.port) return "";
+  if (u.username || u.password) return "";
+  if (u.pathname !== "/" && u.pathname !== "") return "";
+  const port = Number.parseInt(u.port, 10);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return "";
+  return `${u.protocol}//${u.host}`;
+}
+
+/**
+ * Parse a signed Peer-Card / invite URI:
+ *   dnis-peer://<host:port>/?address=<label.nodeId>
+ * or dnis-peer://<base64url-json>.
+ */
+export function parsePeerCardUri(uri: string): { endpoint: string; address?: string } | null {
+  const raw = uri.trim();
+  if (!/^dnis-peer:\/\//i.test(raw)) return null;
+  const rest = raw.slice("dnis-peer://".length);
+  try {
+    const u = new URL(`http://${rest}`);
+    if (u.hostname && u.port) {
+      const ep = normalizePeerEndpoint(`http://${u.host}`);
+      if (!ep) return null;
+      const address = u.searchParams.get("address") ?? undefined;
+      return { endpoint: ep, address };
+    }
+  } catch {
+    // fall through to base64 form
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(rest.replace(/\/$/, ""), "base64url").toString("utf8")) as {
+      endpoint?: string;
+      address?: string;
+    };
+    const ep = normalizePeerEndpoint(decoded.endpoint ?? "");
+    if (!ep) return null;
+    return { endpoint: ep, address: decoded.address };
+  } catch {
+    return null;
+  }
+}
+
+export function buildPeerCardUri(endpoint: string, address: string): string {
+  const norm = normalizePeerEndpoint(endpoint);
+  if (!norm) throw new Error(`Invalid peer endpoint: ${endpoint}`);
+  const u = new URL(norm);
+  return `dnis-peer://${u.host}/?address=${encodeURIComponent(address)}`;
 }
 
 function httpRequestJson(
@@ -725,20 +1131,50 @@ export class DnisSiteDaemon {
   private readonly gossipIntervalMs: number;
   private readonly peerTimeoutMs: number;
   private readonly autoSeedStarter: boolean;
+  private readonly stateDir?: string;
+  private zkDiscoverable: boolean;
+  private readonly advertiseEndpointOption?: string;
+  private readonly lanDiscovery: boolean;
+  private lanSocket: UdpSocket | null = null;
+  private readonly containerInstanceId = randomBytes(16).toString("hex");
+  private registrationToken: ContainerRegistrationToken | null = null;
+  private readonly ipReplacementTable = new Map<string, IpReplacementEntry>();
+  private readonly serviceEndpoints = new Map<DnisSubProtocol, string>();
+  private readonly identitySource: IdentitySource;
 
   private boundGatewayPort = 0;
   private boundPeerPort = 0;
 
   constructor(options: DnisSiteDaemonOptions = {}) {
-    const label = sanitizeSiteLabel(options.label ?? "dnis-site");
-    this.identity = options.identity ?? loadOrCreateIdentity(label, options.stateDir);
+    this.stateDir = options.stateDir;
+    const params = readContainerParams(options.stateDir);
+    // Precedence: explicit options > container-params.json > defaults.
+    const label = sanitizeSiteLabel(options.label ?? params?.label ?? "dnis-site");
+    const canonical = options.distributedId ?? params?.distributedId;
+    const ceremonyKeys = options.ceremonyKeyPair ?? readCeremonyKeyPair(options.stateDir, options.ceremonyKeysPath);
+    const base = options.identity ?? loadOrCreateIdentity(label, options.stateDir);
+    this.identity = ensureRealMlKemHop(bindCanonicalIdentity(base, canonical, ceremonyKeys, options.ceremonyDelegation));
+    this.identitySource = this.identity.identitySource ?? "self-generated";
+    if (options.stateDir && !options.identity) {
+      try {
+        writeFileSync(join(options.stateDir, "site-identity.json"), JSON.stringify(this.identity, null, 2), { mode: 0o600 });
+      } catch {
+        // non-fatal
+      }
+    }
+    this.zkDiscoverable = options.zkDiscoverable ?? params?.zkDiscoverable ?? true;
+    this.advertiseEndpointOption = options.advertiseEndpoint ?? params?.advertiseEndpoint;
+    this.lanDiscovery = options.lanDiscovery ?? process.env["DNIS_LAN_DISCOVERY"] === "1";
+    if (options.ircEndpoint) this.serviceEndpoints.set("irc", options.ircEndpoint);
+    else if (process.env["DNIS_IRC_ENDPOINT"]) this.serviceEndpoints.set("irc", process.env["DNIS_IRC_ENDPOINT"]!);
+    if (options.gopherEndpoint) this.serviceEndpoints.set("gopher", options.gopherEndpoint);
     this.primaryDistributedId = this.identity.distributedId;
     this.requestedGatewayPort = options.gatewayPort ?? DEFAULT_GATEWAY_PORT;
     this.peerBind = options.peerBind ?? "0.0.0.0";
     this.requestedPeerPort = options.peerPort ?? DEFAULT_PEER_PORT;
     this.gossipIntervalMs = options.gossipIntervalMs ?? 15_000;
     this.peerTimeoutMs = options.peerTimeoutMs ?? 10_000;
-    this.autoSeedStarter = options.autoSeedStarter ?? true;
+    this.autoSeedStarter = options.autoSeedStarter ?? false;
 
     const primarySite: LocalHostedSite = {
       distributedId: this.identity.distributedId,
@@ -749,21 +1185,10 @@ export class DnisSiteDaemon {
     };
     this.registerLocalSite(primarySite);
 
-    // If caller also provided a wizard-prepared distributedId alias, map it locally for self-served mode.
-    if (options.distributedId) {
-      const parsedAlias = parseDnisAddress(options.distributedId);
-      if (parsedAlias && parsedAlias.canonical.toLowerCase() !== this.identity.distributedId.toLowerCase()) {
-        this.localSites.set(parsedAlias.canonical.toLowerCase(), {
-          ...primarySite,
-          distributedId: parsedAlias.canonical,
-          label: parsedAlias.label
-        });
-      }
-    }
-
-    if (options.peers) {
-      for (const peer of options.peers) {
-        if (peer.trim()) this.bootstrapPeers.add(normalizePeerEndpoint(peer));
+    const peers = options.peers ?? params?.peers ?? [];
+    if (peers.length > 0) {
+      for (const peer of peers) {
+        this.addPeer(peer);
       }
     }
   }
@@ -803,8 +1228,196 @@ export class DnisSiteDaemon {
   }
 
   public addPeer(endpoint: string): void {
-    const norm = normalizePeerEndpoint(endpoint);
+    const card = parsePeerCardUri(endpoint);
+    const norm = card ? card.endpoint : normalizePeerEndpoint(endpoint);
     if (norm) this.bootstrapPeers.add(norm);
+  }
+
+  public get advertisedEndpoint(): string {
+    if (this.advertiseEndpointOption) {
+      const n = normalizePeerEndpoint(this.advertiseEndpointOption);
+      if (n) return n;
+    }
+    return this.peerEndpointUrl;
+  }
+
+  public get isZkDiscoverable(): boolean {
+    return this.zkDiscoverable;
+  }
+
+  public setZkDiscoverable(approved: boolean): void {
+    this.zkDiscoverable = approved;
+    this.registrationToken = null;
+    if (this.stateDir) {
+      try {
+        writeFileSync(join(this.stateDir, "zk-discoverability.json"), JSON.stringify({ approved }), { mode: 0o600 });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public getSubProtocolSlots(): SubProtocolSlots {
+    return {
+      site: true,
+      irc: this.serviceEndpoints.has("irc"),
+      gopher: this.serviceEndpoints.has("gopher")
+    };
+  }
+
+  public registerService(service: DnisSubProtocol, endpoint: string): boolean {
+    if (service === "site") return false;
+    const norm = normalizePeerEndpoint(endpoint);
+    if (!norm) return false;
+    try {
+      const host = new URL(norm).hostname;
+      if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") return false;
+    } catch {
+      return false;
+    }
+    this.serviceEndpoints.set(service, norm);
+    this.registrationToken = null;
+    return true;
+  }
+
+  public getIpReplacementTable(): IpReplacementEntry[] {
+    const now = Date.now();
+    const out: IpReplacementEntry[] = [];
+    for (const [k, e] of this.ipReplacementTable) {
+      if (e.expiresAt < now) {
+        this.ipReplacementTable.delete(k);
+        continue;
+      }
+      out.push({ ...e });
+    }
+    return out;
+  }
+
+  private syntheticIpFor(address: string, service: DnisSubProtocol): string {
+    const h = sha3_256(`ElysiumX2/DNIS/SyntheticIp/${service}/${address.toLowerCase()}`);
+    return `100.${64 + (h[0]! % 64)}.${h[1]!}.${(h[2]! % 254) + 1}`;
+  }
+
+  /** Update the IP Replacement Table ONLY after lease signature + identity binding + ZK liveness verification succeed. */
+  private updateIpReplacementTable(record: SignedPeerLeaseRecord, endpoint: string): boolean {
+    const info = record.nodeInfo;
+    if (!verifySignedPeerLeaseRecord(record)) return false;
+    if (!info.zkLiveness) return false;
+    if (!verifyZkLivenessProof(info.zkLiveness, info.classicalPublicKeyPem, info.pqcPublicKeyHex, info.distributedId)) return false;
+    const slots = info.subProtocols ?? { site: true, irc: false, gopher: false };
+    for (const service of ["site", "irc", "gopher"] as DnisSubProtocol[]) {
+      if (!slots[service]) continue;
+      const key = `${info.distributedId.toLowerCase()}|${service}`;
+      this.ipReplacementTable.set(key, {
+        canonicalAddress: info.distributedId,
+        service,
+        syntheticIp: this.syntheticIpFor(info.distributedId, service),
+        localRoute: service === "site"
+          ? `/dnis/${info.distributedId}/`
+          : service === "irc"
+            ? `/dnis-irc/${info.distributedId}/`
+            : `/dnis-gopher/${info.distributedId}/`,
+        garlicHops: [info.garlicHop.hopId],
+        zkOnline: true,
+        lastVerifiedEpoch: info.zkLiveness.epoch,
+        expiresAt: Math.min(info.expiresAt, info.zkLiveness.expiresAt),
+        endpoint
+      });
+    }
+    return true;
+  }
+
+  private registrationTranscript(t: Omit<ContainerRegistrationToken, "signature">): Buffer {
+    return domainHash(
+      "ElysiumX2/DNIS/ContainerRegistrationToken/v1",
+      t.canonicalAddress,
+      t.containerInstanceId,
+      JSON.stringify(t.subProtocols),
+      t.handshakeMode,
+      t.identitySource,
+      t.daemonClassicalPublicKeyPem,
+      t.daemonPqcPublicKeyHex,
+      t.genesisAnchorHex,
+      String(t.issuedAt)
+    );
+  }
+
+  public getRegistrationToken(): ContainerRegistrationToken {
+    if (!this.registrationToken) {
+      const unsigned: Omit<ContainerRegistrationToken, "signature"> = {
+        schema: "elysiumx2-dnis-registration-token/1",
+        canonicalAddress: this.identity.distributedId,
+        containerInstanceId: this.containerInstanceId,
+        subProtocols: this.getSubProtocolSlots(),
+        handshakeMode: HYBRID_HANDSHAKE_MODE,
+        identitySource: this.identitySource,
+        daemonClassicalPublicKeyPem: this.identity.signingKeys.classicalPublicKeyPem,
+        daemonPqcPublicKeyHex: this.identity.signingKeys.pqcPublicKeyHex,
+        genesisAnchorHex: GENESIS_ANCHOR_HEX,
+        issuedAt: Date.now()
+      };
+      this.registrationToken = {
+        ...unsigned,
+        signature: signHybrid(this.registrationTranscript(unsigned), this.identity.signingKeys)
+      };
+    }
+    return this.registrationToken;
+  }
+
+  public getRegistrationTokenFingerprint(): string {
+    return sha3_256(JSON.stringify(this.getRegistrationToken())).toString("hex");
+  }
+
+  public verifyRegistration(): {
+    registered: boolean;
+    handshakeMode: string;
+    canonicalAddress: string;
+    registrationTokenFingerprint: string;
+    subProtocols: SubProtocolSlots;
+    zkDiscoverable: boolean;
+    zkLivenessVerified: boolean;
+    identitySource: IdentitySource;
+    identityBindingVerified: boolean;
+    registrationToken: ContainerRegistrationToken;
+  } {
+    const token = this.getRegistrationToken();
+    const { signature, ...unsigned } = token;
+    let sigOk = false;
+    try {
+      sigOk = verifyHybrid(this.registrationTranscript(unsigned), signature, token.daemonClassicalPublicKeyPem, token.daemonPqcPublicKeyHex);
+    } catch {
+      sigOk = false;
+    }
+    const proof = this.buildZkLivenessProof();
+    const zkOk = verifyZkLivenessProof(
+      proof,
+      this.identity.signingKeys.classicalPublicKeyPem,
+      this.identity.signingKeys.pqcPublicKeyHex,
+      this.identity.distributedId
+    );
+    const lease = this.buildSignedLeaseRecord();
+    const bindingOk = verifyLeaseIdentityBinding(lease.nodeInfo);
+    return {
+      registered: sigOk && bindingOk && isRealMlKem768PublicKey(this.identity.garlicHop.mlKem768PublicKeyHex),
+      handshakeMode: HYBRID_HANDSHAKE_MODE,
+      canonicalAddress: this.identity.distributedId,
+      registrationTokenFingerprint: this.getRegistrationTokenFingerprint(),
+      subProtocols: this.getSubProtocolSlots(),
+      zkDiscoverable: this.zkDiscoverable,
+      zkLivenessVerified: zkOk,
+      identitySource: this.identitySource,
+      identityBindingVerified: bindingOk,
+      registrationToken: token
+    };
+  }
+
+  public buildZkLivenessProof(): ZkLivenessProof {
+    return createZkLivenessProof({
+      classicalPublicKeyPem: this.identity.signingKeys.classicalPublicKeyPem,
+      classicalPrivateKeyPem: this.identity.signingKeys.classicalPrivateKeyPem,
+      pqcPublicKeyHex: this.identity.signingKeys.pqcPublicKeyHex,
+      canonicalAddress: this.identity.distributedId
+    });
   }
 
   public getHostedSites(): string[] {
@@ -856,8 +1469,17 @@ export class DnisSiteDaemon {
       leaseCount: leaseSet.leaseCount,
       hostedAddresses: [this.identity.distributedId],
       issuedAt: leaseSet.issuedAt,
-      expiresAt: leaseSet.expiresAt
+      expiresAt: leaseSet.expiresAt,
+      advertisedEndpoint: this.boundPeerPort ? this.advertisedEndpoint : undefined,
+      identitySource: this.identitySource,
+      identityBinding: this.identity.identityBinding,
+      subProtocols: this.getSubProtocolSlots(),
+      zkDiscoverable: this.zkDiscoverable,
+      // The epoch-bound ZK liveness proof is carried inside the signed LeaseSet.
+      zkLiveness: this.buildZkLivenessProof(),
+      registrationTokenFingerprint: this.getRegistrationTokenFingerprint()
     };
+    if (!this.identity.identityBinding) delete nodeInfo.identityBinding;
     const signature = signHybrid(canonicalLeaseTranscript(nodeInfo), this.identity.signingKeys);
     return { nodeInfo, signature };
   }
@@ -865,7 +1487,9 @@ export class DnisSiteDaemon {
   public buildLeaseDirectory(): PeerLeaseDirectory {
     return {
       self: this.buildSignedLeaseRecord(),
-      knownPeers: Array.from(this.knownPeersByAddress.values()).map((entry) => ({
+      advertisedEndpoint: this.boundPeerPort ? this.advertisedEndpoint : undefined,
+      // Do not propagate peers that opted out of network-wide ZK discoverability.
+      knownPeers: Array.from(this.knownPeersByAddress.values()).filter((entry) => entry.record.nodeInfo.zkDiscoverable !== false).map((entry) => ({
         endpoint: entry.endpoint,
         record: entry.record
       }))
@@ -882,11 +1506,13 @@ export class DnisSiteDaemon {
       verifySignedPeerLeaseRecord(directory.self)
     ) {
       const key = directory.self.nodeInfo.distributedId.toLowerCase();
+      const advertised = normalizePeerEndpoint(directory.self.nodeInfo.advertisedEndpoint ?? "");
       this.knownPeersByAddress.set(key, {
-        endpoint: normEndpoint,
+        endpoint: advertised || normEndpoint,
         record: directory.self,
         lastSyncedAt: Date.now()
       });
+      this.updateIpReplacementTable(directory.self, advertised || normEndpoint);
       added++;
     }
 
@@ -896,13 +1522,16 @@ export class DnisSiteDaemon {
         const addr = peer.record.nodeInfo.distributedId.toLowerCase();
         if (addr === this.identity.distributedId.toLowerCase()) continue;
         if (!verifySignedPeerLeaseRecord(peer.record)) continue;
-        const peerEp = normalizePeerEndpoint(peer.endpoint);
+        const peerEp =
+          normalizePeerEndpoint(peer.record.nodeInfo.advertisedEndpoint ?? "") || normalizePeerEndpoint(peer.endpoint);
+        if (!peerEp) continue;
         this.knownPeersByAddress.set(addr, {
           endpoint: peerEp,
           record: peer.record,
           lastSyncedAt: Date.now()
         });
-        this.bootstrapPeers.add(peerEp);
+        if (peer.record.nodeInfo.zkDiscoverable !== false) this.bootstrapPeers.add(peerEp);
+        this.updateIpReplacementTable(peer.record, peerEp);
         added++;
       }
     }
@@ -910,9 +1539,9 @@ export class DnisSiteDaemon {
   }
 
   public async syncPeers(): Promise<number> {
-    const endpoints = new Set<string>(this.bootstrapPeers);
+    const endpoints = new Set<string>(Array.from(this.bootstrapPeers).filter((e) => normalizePeerEndpoint(e)));
     for (const entry of this.knownPeersByAddress.values()) {
-      endpoints.add(entry.endpoint);
+      if (normalizePeerEndpoint(entry.endpoint)) endpoints.add(entry.endpoint);
     }
     const myDir = JSON.stringify(this.buildLeaseDirectory());
     let synced = 0;
@@ -974,6 +1603,8 @@ export class DnisSiteDaemon {
       await this.syncPeers();
     }
 
+    if (this.lanDiscovery) this.startLanDiscovery();
+
     if (this.gossipIntervalMs > 0) {
       this.gossipTimer = setInterval(() => {
         void this.syncPeers();
@@ -993,6 +1624,14 @@ export class DnisSiteDaemon {
       clearInterval(this.gossipTimer);
       this.gossipTimer = null;
     }
+    if (this.lanSocket) {
+      try {
+        this.lanSocket.close();
+      } catch {
+        // ignore
+      }
+      this.lanSocket = null;
+    }
     const closers: Promise<void>[] = [];
     if (this.gatewayServer) {
       const s = this.gatewayServer;
@@ -1007,6 +1646,307 @@ export class DnisSiteDaemon {
     await Promise.all(closers);
   }
 
+  private jsonResponse(res: ServerResponse, status: number, payload: unknown): void {
+    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify(payload));
+  }
+
+  private async handleGatewayApi(
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string,
+    parsedUrl: URL
+  ): Promise<boolean> {
+    const method = (req.method ?? "GET").toUpperCase();
+    if (pathname === "/api/verify-registration" && (method === "GET" || method === "HEAD")) {
+      this.jsonResponse(res, 200, { ok: true, ...this.verifyRegistration() });
+      return true;
+    }
+    if (pathname === "/api/gossip-ping" && method === "GET") {
+      const address = parsedUrl.searchParams.get("address") ?? this.localAddress;
+      const result = await this.internalGossipPing(address);
+      this.jsonResponse(res, result.ok ? 200 : result.statusCode, result);
+      return true;
+    }
+    if (pathname === "/api/discoverability" && method === "POST") {
+      const body = await readStreamBody(req, 64 * 1024);
+      const parsed = JSON.parse(body.toString("utf8") || "{}") as { approved?: unknown };
+      if (typeof parsed.approved !== "boolean") {
+        this.jsonResponse(res, 400, { ok: false, error: "Body must be { approved: true|false }" });
+        return true;
+      }
+      this.setZkDiscoverable(parsed.approved);
+      this.jsonResponse(res, 200, {
+        ok: true,
+        zkDiscoverable: this.zkDiscoverable,
+        message: parsed.approved
+          ? "Approved Network Discoverability over Zero-Knowledge: broadcasting ZK-verified liveness and Network ID gossip."
+          : "Network Discoverability over Zero-Knowledge not approved: local / direct-invite only."
+      });
+      return true;
+    }
+    if (pathname === "/api/discoverability" && method === "GET") {
+      this.jsonResponse(res, 200, { ok: true, zkDiscoverable: this.zkDiscoverable });
+      return true;
+    }
+    if (pathname === "/api/register-service" && method === "POST") {
+      const body = await readStreamBody(req, 64 * 1024);
+      const parsed = JSON.parse(body.toString("utf8") || "{}") as { service?: string; endpoint?: string };
+      if ((parsed.service !== "irc" && parsed.service !== "gopher") || !parsed.endpoint) {
+        this.jsonResponse(res, 400, { ok: false, error: "Body must be { service: 'irc'|'gopher', endpoint: 'http://127.0.0.1:<port>' }" });
+        return true;
+      }
+      const ok = this.registerService(parsed.service, parsed.endpoint);
+      this.jsonResponse(res, ok ? 200 : 400, { ok, subProtocols: this.getSubProtocolSlots() });
+      return true;
+    }
+    if (pathname === "/api/ip-replacement-table" && method === "GET") {
+      this.jsonResponse(res, 200, { ok: true, entries: this.getIpReplacementTable() });
+      return true;
+    }
+    if (pathname === "/api/peer-card" && method === "POST") {
+      const body = await readStreamBody(req, 64 * 1024);
+      const parsed = JSON.parse(body.toString("utf8") || "{}") as { uri?: string };
+      const card = parsed.uri ? parsePeerCardUri(parsed.uri) : null;
+      if (!card) {
+        this.jsonResponse(res, 400, { ok: false, error: "Invalid dnis-peer:// invite URI" });
+        return true;
+      }
+      this.addPeer(card.endpoint);
+      await this.syncPeers();
+      this.jsonResponse(res, 200, { ok: true, endpoint: card.endpoint, address: card.address, knownPeers: this.getKnownPeers() });
+      return true;
+    }
+    return false;
+  }
+
+  /** Internal DNIS gossip ping: verifies registration token binding, ZK liveness and IP Replacement Table reachability. */
+  public async internalGossipPing(address: string): Promise<{
+    ok: boolean;
+    statusCode: number;
+    address: string;
+    online: boolean;
+    zkLivenessVerified: boolean;
+    registrationVerified: boolean;
+    registrationTokenFingerprint?: string;
+    reachableInIpReplacementTable: boolean;
+    epoch: number;
+    subProtocols?: SubProtocolSlots;
+    mode: "local" | "peer" | "unreachable";
+    error?: string;
+  }> {
+    const parsed = parseDnisAddress(address);
+    const epoch = currentZkEpoch();
+    if (!parsed) {
+      return {
+        ok: false, statusCode: 400, address, online: false, zkLivenessVerified: false,
+        registrationVerified: false, reachableInIpReplacementTable: false, epoch, mode: "unreachable",
+        error: "Invalid DNIS address"
+      };
+    }
+    const canonical = parsed.canonical;
+    if (this.localSites.has(canonical.toLowerCase())) {
+      const reg = this.verifyRegistration();
+      return {
+        ok: reg.registered && reg.zkLivenessVerified,
+        statusCode: 200,
+        address: canonical,
+        online: reg.zkLivenessVerified,
+        zkLivenessVerified: reg.zkLivenessVerified,
+        registrationVerified: reg.registered,
+        registrationTokenFingerprint: reg.registrationTokenFingerprint,
+        reachableInIpReplacementTable: true,
+        epoch,
+        subProtocols: reg.subProtocols,
+        mode: "local"
+      };
+    }
+    let entry = this.knownPeersByAddress.get(canonical.toLowerCase());
+    if (!entry || !verifySignedPeerLeaseRecord(entry.record)) {
+      await this.syncPeers();
+      entry = this.knownPeersByAddress.get(canonical.toLowerCase());
+    }
+    if (!entry) {
+      return {
+        ok: false, statusCode: 404, address: canonical, online: false, zkLivenessVerified: false,
+        registrationVerified: false, reachableInIpReplacementTable: false, epoch, mode: "unreachable",
+        error: "DNIS address not known to local gossip mesh"
+      };
+    }
+    try {
+      const nonce = randomBytes(16).toString("hex");
+      const pingRes = await httpRequestJson(`${entry.endpoint}/dnis-peer/ping`, {
+        method: "POST",
+        body: JSON.stringify({ address: canonical, nonce, epoch }),
+        timeoutMs: this.peerTimeoutMs
+      });
+      const reply = JSON.parse(pingRes.body) as {
+        nonce?: string;
+        record?: SignedPeerLeaseRecord;
+        registrationToken?: ContainerRegistrationToken;
+      };
+      const record = reply.record;
+      const leaseOk = !!record && reply.nonce === nonce && verifySignedPeerLeaseRecord(record) &&
+        record.nodeInfo.distributedId.toLowerCase() === canonical.toLowerCase();
+      const zkOk = !!record && !!record.nodeInfo.zkLiveness && verifyZkLivenessProof(
+        record.nodeInfo.zkLiveness,
+        record.nodeInfo.classicalPublicKeyPem,
+        record.nodeInfo.pqcPublicKeyHex,
+        canonical
+      );
+      let regOk = false;
+      const token = reply.registrationToken;
+      if (token && record) {
+        const { signature, ...unsigned } = token;
+        try {
+          regOk =
+            token.canonicalAddress.toLowerCase() === canonical.toLowerCase() &&
+            token.daemonClassicalPublicKeyPem === record.nodeInfo.classicalPublicKeyPem &&
+            token.daemonPqcPublicKeyHex === record.nodeInfo.pqcPublicKeyHex &&
+            token.genesisAnchorHex === GENESIS_ANCHOR_HEX &&
+            verifyHybrid(
+              this.registrationTranscript(unsigned),
+              signature,
+              token.daemonClassicalPublicKeyPem,
+              token.daemonPqcPublicKeyHex
+            ) &&
+            (!record.nodeInfo.registrationTokenFingerprint ||
+              record.nodeInfo.registrationTokenFingerprint === sha3_256(JSON.stringify(token)).toString("hex"));
+        } catch {
+          regOk = false;
+        }
+      }
+      if (leaseOk && zkOk && record) {
+        this.knownPeersByAddress.set(canonical.toLowerCase(), { endpoint: entry.endpoint, record, lastSyncedAt: Date.now() });
+        this.updateIpReplacementTable(record, entry.endpoint);
+      }
+      const table = this.getIpReplacementTable().some(
+        (e) => e.canonicalAddress.toLowerCase() === canonical.toLowerCase() && e.zkOnline
+      );
+      const ok = leaseOk && zkOk && regOk;
+      return {
+        ok,
+        statusCode: ok ? 200 : 502,
+        address: canonical,
+        online: leaseOk && zkOk,
+        zkLivenessVerified: zkOk,
+        registrationVerified: regOk,
+        registrationTokenFingerprint: record?.nodeInfo.registrationTokenFingerprint,
+        reachableInIpReplacementTable: table,
+        epoch,
+        subProtocols: record?.nodeInfo.subProtocols,
+        mode: "peer",
+        error: ok ? undefined : "Internal DNIS gossip ping verification failed (fail-closed)"
+      };
+    } catch (err) {
+      return {
+        ok: false, statusCode: 502, address: canonical, online: false, zkLivenessVerified: false,
+        registrationVerified: false, reachableInIpReplacementTable: false, epoch, mode: "unreachable",
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+
+  private async routeIrc(
+    canonical: string,
+    method: string,
+    innerPath: string,
+    headers: Record<string, string>,
+    body: Buffer
+  ): Promise<InternalHttpResult> {
+    if (canonical.toLowerCase() === this.identity.distributedId.toLowerCase()) {
+      const ep = this.serviceEndpoints.get("irc");
+      if (!ep) {
+        return {
+          statusCode: 404,
+          headers: { "content-type": "application/json; charset=utf-8" },
+          body: Buffer.from(JSON.stringify({ ok: false, error: "No local IRC container registered" }), "utf8")
+        };
+      }
+      return proxyToUpstream(ep, method, innerPath, headers, body, this.peerTimeoutMs);
+    }
+    return {
+      statusCode: 501,
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: Buffer.from(
+        JSON.stringify({ ok: false, error: "Remote IRC sub-protocol routing requires the peer IRC slot; not reachable from this gateway" }),
+        "utf8"
+      )
+    };
+  }
+
+  private startLanDiscovery(): void {
+    const group = "239.255.77.77";
+    const port = 17779;
+    try {
+      const sock = createSocket({ type: "udp4", reuseAddr: true });
+      this.lanSocket = sock;
+      sock.on("message", (msg) => {
+        try {
+          const parsed = JSON.parse(msg.toString("utf8")) as { proto?: string; endpoint?: string; address?: string };
+          if (parsed.proto !== "elysiumx2-dnis-lan-v1" || !parsed.endpoint) return;
+          const ep = normalizePeerEndpoint(parsed.endpoint);
+          if (!ep || ep === this.advertisedEndpoint) return;
+          if (parsed.address && parsed.address.toLowerCase() === this.identity.distributedId.toLowerCase()) return;
+          if (!this.bootstrapPeers.has(ep)) {
+            this.bootstrapPeers.add(ep);
+            void this.syncPeers();
+          }
+        } catch {
+          // ignore malformed announcements
+        }
+      });
+      sock.on("error", () => {
+        try {
+          sock.close();
+        } catch {
+          // ignore
+        }
+        this.lanSocket = null;
+      });
+      sock.bind(port, () => {
+        try {
+          sock.addMembership(group);
+          sock.setMulticastTTL(1);
+        } catch {
+          // multicast unavailable
+        }
+        const announce = () => {
+          if (!this.zkDiscoverable || !this.boundPeerPort) return;
+          const payload = Buffer.from(
+            JSON.stringify({
+              proto: "elysiumx2-dnis-lan-v1",
+              endpoint: this.lanAdvertisedEndpoint(),
+              address: this.identity.distributedId
+            }),
+            "utf8"
+          );
+          try {
+            sock.send(payload, port, group);
+          } catch {
+            // ignore
+          }
+        };
+        announce();
+        const t = setInterval(announce, 10_000);
+        t.unref();
+      });
+      sock.unref();
+    } catch {
+      this.lanSocket = null;
+    }
+  }
+
+  private lanAdvertisedEndpoint(): string {
+    if (this.advertiseEndpointOption) return this.advertisedEndpoint;
+    for (const list of Object.values(networkInterfaces())) {
+      for (const ni of list ?? []) {
+        if (ni.family === "IPv4" && !ni.internal) return `http://${ni.address}:${this.boundPeerPort}`;
+      }
+    }
+    return this.advertisedEndpoint;
+  }
+
   private async handleGatewayRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const rawUrl = req.url ?? "/";
@@ -1014,13 +1954,25 @@ export class DnisSiteDaemon {
       const pathname = parsedUrl.pathname;
 
       if (pathname === "/health" && (req.method === "GET" || req.method === "HEAD")) {
+        const reg = this.verifyRegistration();
         const payload = JSON.stringify({
           ok: true,
           localAddress: this.localAddress,
           gatewayPort: this.boundGatewayPort,
           peerPort: this.boundPeerPort,
           knownPeers: this.getKnownPeers(),
-          hostedSites: this.getHostedSites()
+          hostedSites: this.getHostedSites(),
+          registered: reg.registered,
+          handshakeMode: reg.handshakeMode,
+          canonicalAddress: reg.canonicalAddress,
+          registrationTokenFingerprint: reg.registrationTokenFingerprint,
+          subProtocols: reg.subProtocols,
+          zkDiscoverable: reg.zkDiscoverable,
+          zkLivenessVerified: reg.zkLivenessVerified,
+          identitySource: reg.identitySource,
+          advertisedEndpoint: this.advertisedEndpoint,
+          peerCard: buildPeerCardUri(this.advertisedEndpoint, this.localAddress),
+          ipReplacementTable: this.getIpReplacementTable()
         });
         res.writeHead(200, {
           "content-type": "application/json; charset=utf-8",
@@ -1030,7 +1982,11 @@ export class DnisSiteDaemon {
         return;
       }
 
-      const dnisMatch = /^\/dnis\/([^/]+)(\/.*)?$/.exec(pathname);
+      if (await this.handleGatewayApi(req, res, pathname, parsedUrl)) return;
+
+      const ircMatch = /^\/dnis-irc\/([^/]+)(\/.*)?$/.exec(pathname);
+      const dnisMatch = ircMatch ?? /^\/dnis\/([^/]+)(\/.*)?$/.exec(pathname);
+      const requestedService: DnisSubProtocol = ircMatch ? "irc" : "site";
       if (!dnisMatch) {
         res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: "Use /health or /dnis/<label.id>/<path>" }));
@@ -1049,6 +2005,13 @@ export class DnisSiteDaemon {
       const method = (req.method ?? "GET").toUpperCase();
       const safeHeaders = sanitizeIncomingHeaders(req.headers);
       const body = method === "GET" || method === "HEAD" ? Buffer.alloc(0) : await readStreamBody(req, MAX_REQUEST_BODY_BYTES);
+
+      if (requestedService === "irc") {
+        const ircResult = await this.routeIrc(parsedAddr.canonical, method, innerPath, safeHeaders, body);
+        res.writeHead(ircResult.statusCode, ircResult.headers);
+        res.end(method === "HEAD" ? undefined : ircResult.body);
+        return;
+      }
 
       const localSite = this.localSites.get(parsedAddr.canonical.toLowerCase());
       if (localSite) {
@@ -1089,12 +2052,53 @@ export class DnisSiteDaemon {
     body: Buffer
   ): Promise<InternalHttpResult> {
     if (site.upstreamUrl) {
-      return proxyToUpstream(site.upstreamUrl, method, pathWithQuery, headers, body, this.peerTimeoutMs);
+      const proxied = await proxyToUpstream(site.upstreamUrl, method, pathWithQuery, headers, body, this.peerTimeoutMs);
+      return this.maybeRewriteHtml(proxied, site.distributedId);
     }
 
     const parsed = new URL(pathWithQuery, "http://dnis.local");
     const pathname = parsed.pathname;
     const siteKey = site.distributedId.toLowerCase();
+    const hasCustomIndex = !!site.siteDir && existsSync(join(site.siteDir, "index.html")) && !this.seededStarterSites.has(siteKey);
+    const viewOnlyDefault = !hasCustomIndex && !this.seededStarterSites.has(siteKey);
+
+    if (viewOnlyDefault) {
+      // Strictly view-only Apache-style default network page: no writes, no forms, no admin.
+      if (method !== "GET" && method !== "HEAD") {
+        return {
+          statusCode: 405,
+          headers: {
+            "content-type": "text/plain; charset=utf-8",
+            allow: "GET, HEAD",
+            "content-security-policy": VIEW_ONLY_CSP
+          },
+          body: Buffer.from("Method Not Allowed: this DNIS default network page is view-only", "utf8")
+        };
+      }
+      if (pathname === "/" || pathname === "/index.html") {
+        return {
+          statusCode: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "content-security-policy": VIEW_ONLY_CSP,
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "no-referrer",
+            "x-elysium-dnis-view-only": "true"
+          },
+          body: Buffer.from(this.renderDefaultNetworkPage(site.distributedId), "utf8")
+        };
+      }
+      if (pathname === "/style.css" && site.siteDir && existsSync(join(site.siteDir, "style.css"))) {
+        // fall through to static serving
+      } else {
+        return {
+          statusCode: 404,
+          headers: { "content-type": "text/plain; charset=utf-8", "content-security-policy": VIEW_ONLY_CSP },
+          body: Buffer.from("Not Found", "utf8")
+        };
+      }
+    }
 
     // Built-in interactive guestbook/echo endpoints for starter site (when no custom upstream is set)
     if (pathname === "/api/guestbook" && method === "GET") {
@@ -1155,9 +2159,9 @@ export class DnisSiteDaemon {
 
     if (!site.siteDir) {
       return {
-        statusCode: 200,
-        headers: { "content-type": "text/html; charset=utf-8" },
-        body: Buffer.from(renderStarterHtml(site.distributedId, this.guestbookBySite.get(siteKey) ?? []), "utf8")
+        statusCode: 404,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+        body: Buffer.from("Not Found", "utf8")
       };
     }
 
@@ -1221,11 +2225,71 @@ export class DnisSiteDaemon {
     const ext = extname(candidateReal).toLowerCase();
     const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
     const fileBuf = readFileSync(candidateReal);
-    return {
-      statusCode: 200,
-      headers: { "content-type": contentType },
-      body: fileBuf
-    };
+    return this.maybeRewriteHtml(
+      {
+        statusCode: 200,
+        headers: { "content-type": contentType },
+        body: fileBuf
+      },
+      site.distributedId
+    );
+  }
+
+  private maybeRewriteHtml(result: InternalHttpResult, distributedId: string): InternalHttpResult {
+    const ct = (result.headers["content-type"] ?? "").toLowerCase();
+    if (!ct.includes("text/html")) return result;
+    const rewritten = rewriteRootRelativeLinks(result.body.toString("utf8"), distributedId);
+    return { ...result, body: Buffer.from(rewritten, "utf8") };
+  }
+
+  private renderDefaultNetworkPage(distributedId: string): string {
+    const reg = this.verifyRegistration();
+    const proof = this.buildZkLivenessProof();
+    const online = reg.zkLivenessVerified;
+    const peers = this.knownPeersByAddress.size;
+    const slots = reg.subProtocols;
+    const active = (Object.keys(slots) as DnisSubProtocol[]).filter((k) => slots[k]);
+    const status = online ? `ONLINE &middot; ZK-Verified (epoch ${proof.epoch})` : "OFFLINE";
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex" />
+  <title>dnis://${escapeHtml(distributedId)} — DNIS Network Node</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #f4f6f8; color: #1f2933; margin: 0; padding: 2rem 1rem; }
+    main { max-width: 760px; margin: 0 auto; background: #fff; border: 1px solid #d9e2ec; border-radius: 10px; padding: 1.5rem 2rem; }
+    h1 { font-size: 1.5rem; margin: 0 0 0.5rem; word-break: break-all; }
+    .ok { color: #0b6b2e; font-weight: 700; }
+    table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+    th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #e4e7eb; vertical-align: top; }
+    th { width: 42%; color: #52606d; font-weight: 600; }
+    code { word-break: break-all; }
+    .note { margin-top: 1.25rem; padding: 0.75rem 1rem; background: #eef4ff; border-left: 4px solid #3b82f6; }
+    footer { margin-top: 1rem; color: #7b8794; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>It works! DNIS network node is active</h1>
+    <p>View-only network verification page (no login, no write access, no administration).</p>
+    <table>
+      <tr><th>Verified DNIS Network ID</th><td><code>dnis://${escapeHtml(distributedId)}</code></td></tr>
+      <tr><th>ZK Liveness</th><td class="ok">${status}</td></tr>
+      <tr><th>ZK Discoverability approved</th><td>${reg.zkDiscoverable ? "Yes" : "No (direct-invite / local only)"}</td></tr>
+      <tr><th>Container Registration</th><td>${reg.registered ? "Registered &amp; verified" : "Not verified"}</td></tr>
+      <tr><th>Registration Token Fingerprint</th><td><code>${escapeHtml(reg.registrationTokenFingerprint)}</code></td></tr>
+      <tr><th>Hybrid Handshake</th><td>${escapeHtml(reg.handshakeMode)}</td></tr>
+      <tr><th>Identity Source</th><td>${escapeHtml(reg.identitySource)}</td></tr>
+      <tr><th>Active Sub-Protocol Services</th><td>${escapeHtml(active.join(", "))}</td></tr>
+      <tr><th>Gossip Peer Count</th><td>${peers}</td></tr>
+    </table>
+    <p class="note">This node is active on the DNIS network and is awaiting a front-facing site. Place an <code>index.html</code> in the container <code>www/</code> directory to publish a website at this address.</p>
+    <footer>ElysiumX&sup2; DNIS Site Daemon &middot; read-only</footer>
+  </main>
+</body>
+</html>`;
   }
 
   private async fetchFromRemotePeer(
@@ -1261,7 +2325,14 @@ export class DnisSiteDaemon {
       };
     }
 
-    // Re-verify cached lease record before sending
+    // Re-verify cached lease record before sending; refresh expired leases once via gossip.
+    if (!verifySignedPeerLeaseRecord(peerEntry.record)) {
+      await this.syncPeers();
+      const refreshedLease = this.knownPeersByAddress.get(key);
+      if (refreshedLease && verifySignedPeerLeaseRecord(refreshedLease.record)) {
+        peerEntry = refreshedLease;
+      }
+    }
     if (!verifySignedPeerLeaseRecord(peerEntry.record)) {
       this.knownPeersByAddress.delete(key);
       return {
@@ -1284,7 +2355,9 @@ export class DnisSiteDaemon {
     const replyKeyPair = generateKeyPairSync("x25519");
     const replyPubPem = replyKeyPair.publicKey.export({ type: "spki", format: "pem" }).toString();
     const replyPrivPem = replyKeyPair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    const replyMlKemHex = domainHash("ElysiumX2/DNIS/ReplyMLKEM/v1", requestId, replyPubPem).toString("hex");
+    const replyKem = generateMlKem768KeyPair();
+    const replyMlKemHex = replyKem.mlKem768PublicKeyHex;
+    registerMlKemPrivateKey(replyMlKemHex, replyKem.mlKem768PrivateKeyHex);
 
     const requestClove: GarlicHttpRequestClove = {
       requestId,
@@ -1385,8 +2458,9 @@ export class DnisSiteDaemon {
     }
 
     // Fail-closed cryptographic verification of DNIS address ownership + hybrid signature
-    const verified = verifySignedGarlicResponse(
+    const verified = verifySignedGarlicResponseWithLease(
       responseClove,
+      peerEntry.record,
       targetAddress,
       requestId,
       method,
@@ -1442,12 +2516,37 @@ export class DnisSiteDaemon {
         const body = await readStreamBody(req, 1024 * 1024);
         const incoming = JSON.parse(body.toString("utf8")) as PeerLeaseDirectory;
         // We don't infer/leak remote IP from socket; only gossiped explicit peer endpoints are merged.
-        if (Array.isArray(incoming?.knownPeers)) {
-          this.mergePeerDirectory("", { self: incoming.self, knownPeers: incoming.knownPeers });
+        if (incoming && Array.isArray(incoming.knownPeers)) {
+          const senderEndpoint =
+            normalizePeerEndpoint(incoming.self?.nodeInfo?.advertisedEndpoint ?? "") ||
+            normalizePeerEndpoint(incoming.advertisedEndpoint ?? "");
+          this.mergePeerDirectory(senderEndpoint, {
+            self: incoming.self ?? null,
+            advertisedEndpoint: incoming.advertisedEndpoint,
+            knownPeers: incoming.knownPeers
+          });
         }
         const dir = this.buildLeaseDirectory();
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(dir));
+        return;
+      }
+
+      if (pathname === "/dnis-peer/ping" && req.method === "POST") {
+        const body = await readStreamBody(req, 64 * 1024);
+        const ping = JSON.parse(body.toString("utf8") || "{}") as { address?: string; nonce?: string };
+        const target = (ping.address ?? "").toLowerCase();
+        if (target && !this.localSites.has(target)) {
+          this.jsonResponse(res, 404, { ok: false, error: "DNIS address not hosted on this node" });
+          return;
+        }
+        this.jsonResponse(res, 200, {
+          ok: true,
+          nonce: ping.nonce,
+          record: this.buildSignedLeaseRecord(),
+          registrationToken: this.getRegistrationToken(),
+          advertisedEndpoint: this.advertisedEndpoint
+        });
         return;
       }
 
@@ -1525,6 +2624,13 @@ export class DnisSiteDaemon {
   }
 }
 
+function params0Label(stateDir: string | undefined): string {
+  // Best-effort label discovery: if DNIS_STATE_DIR points at ~/.elysiumx2-dnis/<label>, use its basename.
+  if (!stateDir) return "dnis-site";
+  const base = stateDir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "dnis-site";
+  return base || "dnis-site";
+}
+
 export function parseServeCliArgs(argv: string[]): DnisSiteDaemonOptions {
   const peers: string[] = [];
   if (process.env["DNIS_PEERS"]) {
@@ -1533,7 +2639,17 @@ export function parseServeCliArgs(argv: string[]): DnisSiteDaemonOptions {
     }
   }
 
-  let label = process.env["DNIS_LABEL"] ?? "dnis-site";
+  let label: string | undefined = process.env["DNIS_LABEL"];
+  let ceremonyKeysPath = process.env["DNIS_CEREMONY_KEYS"];
+  let advertiseEndpoint = process.env["DNIS_ADVERTISE_ENDPOINT"];
+  let zkDiscoverable: boolean | undefined =
+    process.env["DNIS_ZK_DISCOVERABLE"] === undefined ? undefined : process.env["DNIS_ZK_DISCOVERABLE"] !== "0";
+  let lanDiscovery: boolean | undefined = process.env["DNIS_LAN_DISCOVERY"] === undefined ? undefined : process.env["DNIS_LAN_DISCOVERY"] === "1";
+  let ircEndpoint = process.env["DNIS_IRC_ENDPOINT"];
+  const gatewayPortExplicit = !!process.env["DNIS_GATEWAY_PORT"];
+  const peerPortExplicit = !!process.env["DNIS_PEER_PORT"];
+  let gatewayPortSet = gatewayPortExplicit;
+  let peerPortSet = peerPortExplicit;
   let distributedId = process.env["DNIS_DISTRIBUTED_ID"];
   let siteDir = process.env["DNIS_SITE_DIR"];
   let upstreamUrl = process.env["DNIS_UPSTREAM"];
@@ -1576,15 +2692,46 @@ export function parseServeCliArgs(argv: string[]): DnisSiteDaemonOptions {
     } else if (arg === "--peer" && next) {
       peers.push(next);
       i++;
+    } else if (arg === "--zk-discoverable" && next) {
+      zkDiscoverable = !(next === "0" || next.toLowerCase() === "false" || next.toLowerCase() === "no");
+      i++;
+    } else if (arg === "--ceremony-keys" && next) {
+      ceremonyKeysPath = next;
+      i++;
+    } else if (arg === "--advertise-endpoint" && next) {
+      advertiseEndpoint = next;
+      i++;
+    } else if (arg === "--lan-discovery") {
+      lanDiscovery = true;
+    } else if (arg === "--irc-endpoint" && next) {
+      ircEndpoint = next;
+      i++;
+    } else if (arg === "--peer-card" && next) {
+      peers.push(next);
+      i++;
     }
+    if (arg === "--gateway-port") gatewayPortSet = true;
+    if (arg === "--peer-port") peerPortSet = true;
   }
 
-  const cleanLabel = sanitizeSiteLabel(label);
-  const resolvedStateDir = stateDir ?? join(homedir(), ".elysiumx2-dnis", cleanLabel);
-  const resolvedSiteDir = siteDir ?? join(resolvedStateDir, "www");
+  const cleanLabel = label !== undefined ? sanitizeSiteLabel(label) : undefined;
+  const paramsPreview = readContainerParams(stateDir ?? join(homedir(), ".elysiumx2-dnis", cleanLabel ?? sanitizeSiteLabel(params0Label(stateDir))));
+  const effectiveLabel = cleanLabel ?? sanitizeSiteLabel(paramsPreview?.label ?? "dnis-site");
+  const resolvedStateDir = stateDir ?? join(homedir(), ".elysiumx2-dnis", effectiveLabel);
+  const params = readContainerParams(resolvedStateDir);
+  const resolvedSiteDir = siteDir ?? params?.siteDir ?? join(resolvedStateDir, "www");
+  if (!gatewayPortSet && params?.gatewayPort) gatewayPort = params.gatewayPort;
+  if (!peerPortSet && params?.peerPort) peerPort = params.peerPort;
+  if (peers.length === 0 && params?.peers) peers.push(...params.peers);
+  if (zkDiscoverable === undefined && params?.zkDiscoverable !== undefined) zkDiscoverable = params.zkDiscoverable;
 
   return {
-    label: cleanLabel,
+    label: cleanLabel ?? (params?.label ? sanitizeSiteLabel(params.label) : undefined),
+    ceremonyKeysPath,
+    advertiseEndpoint,
+    zkDiscoverable,
+    lanDiscovery,
+    ircEndpoint,
     distributedId,
     siteDir: resolvedSiteDir,
     upstreamUrl,
