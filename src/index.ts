@@ -15,3 +15,4 @@ export * from "./container/tiers.js";
 export * from "./container/self-test.js";
 export * from "./container/autobuild.js";
 export * as browserSdk from "./browser-sdk/index.js";
+export * from "./onboarding/wizard-script.js";
