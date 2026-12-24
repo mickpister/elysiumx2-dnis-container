@@ -615,7 +615,7 @@ function psScript(n: Normalized): string {
     '  if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }',
     "",
     '  Step "7/9 Writing the browser-prepared container parameters to $DnisDir\\container-params.json"',
-    ...psHere("Params", containerParamsJson(n)).map((line) => (line ? "  " + line : line)),
+    ...psHere("Params", containerParamsJson(n)),
     '  Write-UnixFile (Join-Path $DnisDir "container-params.json") $Params',
     "",
     '  Step "8/9 Starting the localhost 127.0.0.1:$Port SSH listener"',
