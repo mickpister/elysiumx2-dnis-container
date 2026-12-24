@@ -99,6 +99,7 @@ describe("Wizard Complete Script generator", () => {
       expect(s).toContain("container-params.json");
       expect(s).toContain('"flavor": "devuan-slim"');
       expect(s).toContain("elysium-local-sshd.sh --port");
+      expect(s).toContain("dnis-termux.js\" serve");
       expect(s).toContain("./scripts/elysium-install.sh devuan-slim nginx none");
       expect(s).toContain('ssh -F "$CONF" "elysium-$LABEL"');
       expect(s).toContain("https://github.com/mickpister/elysiumx2-dnis-container.git");
@@ -195,7 +196,9 @@ describe("scripts/elysium-local-sshd.sh", () => {
   it("runs the generated macOS wizard end to end against a local clone and logs in over SSH", () => {
     const home = mkdtempSync(join(tmpdir(), "dnis-e2e-"));
     const port = 25100 + Math.floor(Math.random() * 2000);
-    const env = { ...process.env, HOME: home, ELYSIUM_DNIS_NO_CONNECT: "1" };
+    const gatewayPort = 27200 + Math.floor(Math.random() * 1000);
+    const peerPort = 28300 + Math.floor(Math.random() * 1000);
+    const env = { ...process.env, HOME: home, ELYSIUM_DNIS_NO_CONNECT: "1", DNIS_GATEWAY_PORT: String(gatewayPort), DNIS_PEER_PORT: String(peerPort) };
     try {
       // Local clone of the working tree (includes not-yet-committed files via a temporary copy of the repo).
       const repoCopy = join(home, "repo-src");
@@ -226,6 +229,13 @@ describe("scripts/elysium-local-sshd.sh", () => {
       const ak = readFileSync(join(home, ".elysiumx2-dnis", "mickpister", "authorized_keys"), "utf8").trim().split("\n");
       expect(ak.length).toBe(1);
     } finally {
+      const pidFile = join(home, ".elysiumx2-dnis", "mickpister", "site-daemon.pid");
+      if (existsSync(pidFile)) {
+        const pid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+        if (Number.isInteger(pid) && pid > 1) {
+          try { process.kill(pid, "SIGTERM"); } catch {}
+        }
+      }
       spawnSync("sh", [script, "stop", "--label", "mickpister"], { env });
       rmSync(home, { recursive: true, force: true });
     }

@@ -8,6 +8,7 @@ export * from "./transport/garlic.js";
 export * from "./transport/gossip.js";
 export * from "./transport/gopher-relay.js";
 export * from "./transport/reconnect.js";
+export * from "./transport/site-daemon.js";
 export * from "./bridge/virtual-bridge.js";
 export * from "./bridge/repo-cascade.js";
 export * from "./bridge/localhost-ssh.js";

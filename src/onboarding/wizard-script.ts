@@ -24,6 +24,8 @@ export interface WizardCompleteScriptParams {
   distributedId: string;
   containerName?: string;
   port?: number;
+  gatewayPort?: number;
+  peerPort?: number;
   flavor?: string;
   privateKeyPem: string;
   /** OpenSSH "ssh-ed25519 AAAA..." line or the SPKI PEM public key produced by onboarding. */
@@ -154,6 +156,8 @@ interface Normalized {
   distributedId: string;
   containerName: string;
   port: number;
+  gatewayPort: number;
+  peerPort: number;
   flavor: string;
   privateKeyPem: string;
   publicKey: string;
@@ -190,6 +194,10 @@ function normalize(params: WizardCompleteScriptParams): Normalized {
   const label = sanitizeWizardLabel(params.label);
   const rawPort = params.port ?? 2222;
   const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort < 65536 ? rawPort : 2222;
+  const rawGatewayPort = params.gatewayPort ?? 17777;
+  const gatewayPort = Number.isInteger(rawGatewayPort) && rawGatewayPort > 0 && rawGatewayPort < 65536 ? rawGatewayPort : 17777;
+  const rawPeerPort = params.peerPort ?? 17778;
+  const peerPort = Number.isInteger(rawPeerPort) && rawPeerPort > 0 && rawPeerPort < 65536 ? rawPeerPort : 17778;
   const distributedId = safeToken(params.distributedId, label, /^[A-Za-z0-9._-]{1,128}$/);
   const containerName = safeToken(params.containerName, `elysium-${label}`, /^[A-Za-z0-9._-]{1,128}$/);
   const sshUser = safeToken(params.sshUser, "elysium", /^[A-Za-z0-9._-]{1,64}$/);
@@ -209,6 +217,8 @@ function normalize(params: WizardCompleteScriptParams): Normalized {
     distributedId,
     containerName,
     port,
+    gatewayPort,
+    peerPort,
     flavor: canonicalWizardFlavor(params.flavor),
     privateKeyPem: normalizePem(params.privateKeyPem),
     publicKey: toOpenSshPublicKey(params.publicKeyOpenSsh, `elysiumx2-dnis-${label}`),
@@ -231,6 +241,8 @@ function containerParamsJson(n: Normalized): string {
         distributedId: n.distributedId,
         containerName: n.containerName,
         port: n.port,
+        gatewayPort: n.gatewayPort,
+        peerPort: n.peerPort,
         bindHost: "127.0.0.1",
         flavor: n.flavor,
         tierMb: n.tierMb,
@@ -409,10 +421,14 @@ function unixScript(n: Normalized): string {
     "set -eu",
     "",
     `LABEL=${shQuote(n.label)}`,
+    `DISTRIBUTED_ID=${shQuote(n.distributedId)}`,
     `PORT=${n.port}`,
+    `GATEWAY_PORT="\${DNIS_GATEWAY_PORT:-${n.gatewayPort}}"`,
+    `PEER_PORT="\${DNIS_PEER_PORT:-${n.peerPort}}"`,
     `REPO_URL=${shQuote(n.repoUrl)}`,
     'REPO_DIR="$HOME/elysiumx2-dnis-container"',
     'DNIS_DIR="$HOME/.elysiumx2-dnis/$LABEL"',
+    'SITE_DIR="$DNIS_DIR/www"',
     'SSH_DIR="$HOME/.ssh"',
     'KEY="$SSH_DIR/elysium_${LABEL}_ed25519"',
     'PUB="$KEY.pub"',
@@ -476,8 +492,19 @@ function unixScript(n: Normalized): string {
     'step "8/9 Starting the localhost 127.0.0.1:$PORT SSH listener"',
     "chmod +x ./scripts/elysium-local-sshd.sh 2>/dev/null || true",
     'sh ./scripts/elysium-local-sshd.sh --port "$PORT" --label "$LABEL" --authorized-keys "$DNIS_DIR/authorized_keys" --state-dir "$DNIS_DIR/sshd"',
+    'mkdir -p "$SITE_DIR"',
+    'if [ "${ELYSIUM_DNIS_NO_SITE_DAEMON:-0}" = "1" ]; then',
+    '  echo "DNIS site daemon startup skipped (ELYSIUM_DNIS_NO_SITE_DAEMON=1)."',
+    'elif node -e "const n=require(\'net\');const s=n.connect(Number(process.argv[1]),\'127.0.0.1\',()=>{s.end();process.exit(0)});s.on(\'error\',()=>process.exit(1));setTimeout(()=>process.exit(1),500);" "$GATEWAY_PORT" 2>/dev/null; then',
+    '  echo "DNIS site daemon is already listening on 127.0.0.1:$GATEWAY_PORT."',
+    "else",
+    '  nohup node "$REPO_DIR/dist/cli/dnis-termux.js" serve --label "$LABEL" --distributed-id "$DISTRIBUTED_ID" --site-dir "$SITE_DIR" --state-dir "$DNIS_DIR" --gateway-port "$GATEWAY_PORT" --peer-port "$PEER_PORT" > "$DNIS_DIR/site-daemon.log" 2>&1 </dev/null &',
+    '  echo $! > "$DNIS_DIR/site-daemon.pid"',
+    '  echo "Started DNIS site daemon (PID $(cat "$DNIS_DIR/site-daemon.pid")) on http://127.0.0.1:$GATEWAY_PORT/dnis/$DISTRIBUTED_ID/"',
+    "fi",
     "",
     'step "9/9 Ready"',
+    'echo "Local DNIS Site Gateway: http://127.0.0.1:$GATEWAY_PORT/dnis/$DISTRIBUTED_ID/"',
     'echo "Inside the SSH shell, install your Linux flavor with:"',
     `echo "    cd ~/elysiumx2-dnis-container && ./scripts/elysium-install.sh ${n.flavor} nginx none"`,
     'echo "Reconnect later with:"',
@@ -519,11 +546,15 @@ function psScript(n: Normalized): string {
     "# ============================================================================",
     '$ErrorActionPreference = "Stop"',
     "",
-    `$Label   = "${n.label}"`,
-    `$Port    = ${n.port}`,
+    `$Label         = "${n.label}"`,
+    `$DistributedId = "${n.distributedId}"`,
+    `$Port          = ${n.port}`,
+    `$GatewayPort   = if ($env:DNIS_GATEWAY_PORT) { [int]$env:DNIS_GATEWAY_PORT } else { ${n.gatewayPort} }`,
+    `$PeerPort      = if ($env:DNIS_PEER_PORT) { [int]$env:DNIS_PEER_PORT } else { ${n.peerPort} }`,
     `$RepoUrl = "${n.repoUrl}"`,
     '$RepoDir = Join-Path $HOME "elysiumx2-dnis-container"',
     '$DnisDir = Join-Path $HOME ".elysiumx2-dnis\\$Label"',
+    '$SiteDir = Join-Path $DnisDir "www"',
     '$SshDir  = Join-Path $HOME ".ssh"',
     '$Key     = Join-Path $SshDir "elysium_$($Label)_ed25519"',
     '$Pub     = "$Key.pub"',
@@ -650,11 +681,23 @@ function psScript(n: Normalized): string {
     "  while (-not (Test-Port $Port) -and $tries -lt 20) { Start-Sleep -Milliseconds 500; $tries++ }",
     '  if (Test-Port $Port) { Write-Host "READY: 127.0.0.1:$Port is accepting connections." -ForegroundColor Green }',
     '  else { Write-Host "127.0.0.1:$Port is not listening yet. Start it with Git Bash: sh scripts/elysium-local-sshd.sh --port $Port --label $Label" -ForegroundColor Yellow }',
+    '  New-Item -ItemType Directory -Force -Path $SiteDir | Out-Null',
+    '  if ($env:ELYSIUM_DNIS_NO_SITE_DAEMON -eq "1") {',
+    '    Write-Host "DNIS site daemon startup skipped (ELYSIUM_DNIS_NO_SITE_DAEMON=1)."',
+    '  } elseif (Test-Port $GatewayPort) {',
+    '    Write-Host "DNIS site daemon is already listening on 127.0.0.1:$GatewayPort." -ForegroundColor Green',
+    '  } else {',
+    '    $daemonEntry = Join-Path $RepoDir "dist\cli\dnis-termux.js"',
+    '    $daemonProc = Start-Process -FilePath "node" -WindowStyle Hidden -PassThru -ArgumentList @($daemonEntry, "serve", "--label", $Label, "--distributed-id", $DistributedId, "--site-dir", $SiteDir, "--state-dir", $DnisDir, "--gateway-port", "$GatewayPort", "--peer-port", "$PeerPort")',
+    '    Set-Content -Path (Join-Path $DnisDir "site-daemon.pid") -Value $daemonProc.Id',
+    '    Write-Host "Started DNIS site daemon (PID $($daemonProc.Id)) on http://127.0.0.1:$GatewayPort/dnis/$DistributedId/" -ForegroundColor Green',
+    '  }',
     "} finally {",
     "  Pop-Location",
     "}",
     "",
     'Step "9/9 Ready"',
+    'Write-Host "Local DNIS Site Gateway: http://127.0.0.1:$GatewayPort/dnis/$DistributedId/"',
     'Write-Host "Inside the SSH shell, install your Linux flavor with:"',
     `Write-Host "    cd ~/elysiumx2-dnis-container && ./scripts/elysium-install.sh ${n.flavor} nginx none"`,
     'Write-Host "Reconnect later with:"',

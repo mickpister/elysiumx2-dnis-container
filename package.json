@@ -17,7 +17,8 @@
   },
   "bin": {
     "dnisctl": "./dist/cli/dnisctl.js",
-    "dnis-termux": "./dist/cli/dnis-termux.js"
+    "dnis-termux": "./dist/cli/dnis-termux.js",
+    "dnis-serve": "./dist/cli/dnis-serve.js"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -28,7 +29,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "dnisctl": "node dist/cli/dnisctl.js",
-    "dnis-termux": "node dist/cli/dnis-termux.js"
+    "dnis-termux": "node dist/cli/dnis-termux.js",
+    "dnis-serve": "node dist/cli/dnis-serve.js"
   },
   "keywords": [
     "elysiumx2",
