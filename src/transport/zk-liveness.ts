@@ -252,6 +252,28 @@ export function createZkLivenessProof(params: {
   };
 }
 
+
+function isSmallOrderPoint(p: Point): boolean {
+  if (pointsEqual(p, IDENTITY)) return true;
+  const eight = scalarMult(8n, p);
+  return pointsEqual(eight, IDENTITY);
+}
+
+/** Reject identity, small-order, and otherwise invalid Ed25519 public keys (canonical encoding required). */
+export function isStrongEd25519PublicKey(classicalPublicKeyPem: string): boolean {
+  try {
+    const enc = rawPublicKey(classicalPublicKeyPem);
+    if (enc.length !== 32) return false;
+    const pt = decodePoint(enc);
+    if (!pt) return false;
+    if (!encodePoint(pt).equals(enc)) return false;
+    if (isSmallOrderPoint(pt)) return false;
+    return pointsEqual(scalarMult(L, pt), IDENTITY);
+  } catch {
+    return false;
+  }
+}
+
 export function verifyZkLivenessProof(
   proof: ZkLivenessProof | undefined | null,
   classicalPublicKeyPem: string,
@@ -273,10 +295,15 @@ export function verifyZkLivenessProof(
     const rEnc = Buffer.from(proof.rHex, "hex");
     const R = decodePoint(rEnc);
     if (!A || !R) return false;
+    // Reject identity / small-order / non-canonical keys and commitments before the Schnorr equation.
+    if (!encodePoint(A).equals(aEnc) || !encodePoint(R).equals(rEnc)) return false;
+    if (isSmallOrderPoint(A) || isSmallOrderPoint(R)) return false;
+    if (!pointsEqual(scalarMult(L, A), IDENTITY)) return false;
     const sBytes = Buffer.from(proof.sHex, "hex");
     if (sBytes.length !== 32) return false;
     const s = bytesToBigIntLE(sBytes);
     if (s >= L) return false;
+    if (s === 0n) return false;
     const c = challenge(rEnc, aEnc, proof.epoch, proof.commitmentHex, proof.canonicalAddress);
     const lhs = scalarMult(s, BASE);
     const rhs = pointAdd(R, scalarMult(c, A));

@@ -193,7 +193,7 @@ describe("scripts/elysium-local-sshd.sh", () => {
     }
   });
 
-  it("runs the generated macOS wizard end to end against a local clone and logs in over SSH", () => {
+  it("runs the generated macOS wizard end to end against a local clone and logs in over SSH", async () => {
     const home = mkdtempSync(join(tmpdir(), "dnis-e2e-"));
     const port = 25100 + Math.floor(Math.random() * 2000);
     const gatewayPort = 27200 + Math.floor(Math.random() * 1000);
@@ -213,7 +213,22 @@ describe("scripts/elysium-local-sshd.sh", () => {
       expect(statSync(join(home, ".ssh", "elysium_mickpister_ed25519")).mode & 0o777).toBe(0o600);
       expect(readFileSync(join(home, ".ssh", "config"), "utf8").startsWith("Include config.d/*.conf")).toBe(true);
       const params = JSON.parse(readFileSync(join(home, ".elysiumx2-dnis", "mickpister", "container-params.json"), "utf8"));
-      expect(params.distributedId).toBe(base.distributedId);
+      // No browser ceremony bundle supplied: the wizard generated a real device ceremony identity and persisted it.
+      expect(params.browserDistributedId).toBe(base.distributedId);
+      const dnisDir = join(home, ".elysiumx2-dnis", "mickpister");
+      const evidence = JSON.parse(readFileSync(join(dnisDir, "ceremony-evidence.json"), "utf8"));
+      const ceremonyKp = JSON.parse(readFileSync(join(dnisDir, "ceremony-keypair.json"), "utf8"));
+      expect(params.distributedId).toBe(evidence.ceremony.distributedId);
+      expect(evidence.ceremony.containerPublicKeyPem).toBe(ceremonyKp.classicalPublicKeyPem);
+      expect(statSync(join(dnisDir, "ceremony-keypair.json")).mode & 0o777).toBe(0o600);
+      // Daemon actually started and serves the ceremony identity (proves ceremony keypair + evidence binding).
+      for (let i = 0; i < 60; i++) {
+        try { await fetch(`http://127.0.0.1:${gatewayPort}/health`); break; } catch { await new Promise((r) => setTimeout(r, 250)); }
+      }
+      const health = await fetch(`http://127.0.0.1:${gatewayPort}/health`).then((r) => r.json()) as { canonicalAddress: string; identitySource: string; registered: boolean };
+      expect(health.canonicalAddress).toBe(params.distributedId);
+      expect(health.identitySource).toBe("ceremony-keypair");
+      expect(health.registered).toBe(true);
       expect(params.port).toBe(port);
       const conf = readFileSync(join(home, ".ssh", "config.d", "elysium-mickpister.conf"), "utf8");
       expect(conf).toContain(`Port ${port}`);

@@ -36,6 +36,20 @@ export interface WizardCompleteScriptParams {
   repoUrl?: string;
   tierMb?: number;
   sshUser?: string;
+  /**
+   * Optional browser/BusyBox ceremony bundle for the canonical distributedId. When supplied, the wizard
+   * persists ceremony-keypair.json (private) and ceremony-evidence.json (public) so the daemon can prove
+   * ownership of the canonical address. When omitted, the wizard generates a real ceremony on the device.
+   */
+  ceremonyBundle?: {
+    ceremony: Record<string, unknown>;
+    containerKeyPair: Record<string, unknown>;
+    kdfCost?: number;
+  };
+  /** Optional bootstrap peers (http(s)://host:port or signed dnis-peer:// invite cards). */
+  peers?: string[];
+  /** Enable LAN UDP multicast peer discovery. */
+  lanDiscovery?: boolean;
 }
 
 export type KeyPlacementItem =
@@ -167,6 +181,9 @@ interface Normalized {
   repoUrl: string;
   tierMb: number;
   windows: boolean;
+  ceremonyBundleJson: string;
+  peers: string[];
+  lanDiscovery: boolean;
 }
 
 function defaultSnippet(n: { label: string; distributedId: string; port: number; sshUser: string; windows: boolean }): string {
@@ -227,9 +244,70 @@ function normalize(params: WizardCompleteScriptParams): Normalized {
     genesisMerkleRoot: safeToken(params.genesisMerkleRoot, "", /^[A-Fa-f0-9]{0,256}$/),
     repoUrl,
     tierMb: params.tierMb === 150 || params.tierMb === 500 ? params.tierMb : 250,
+    ceremonyBundleJson: normalizeCeremonyBundle(params.ceremonyBundle, distributedId),
+    peers: (params.peers ?? []).map((x) => String(x).trim()).filter((x) => /^(https?:\/\/|dnis-peer:\/\/)[A-Za-z0-9._~:\/?#@!$&()*+,;=%-]{1,20000}$/.test(x)),
+    lanDiscovery: params.lanDiscovery === true,
     windows
   };
 }
+
+function normalizeCeremonyBundle(bundle: WizardCompleteScriptParams["ceremonyBundle"], distributedId: string): string {
+  if (!bundle) return "";
+  const cer = bundle.ceremony as { distributedId?: unknown };
+  const kp = bundle.containerKeyPair as Record<string, unknown>;
+  if (!cer || cer.distributedId !== distributedId) {
+    throw new Error("ceremonyBundle.ceremony.distributedId must equal the wizard distributedId");
+  }
+  for (const k of ["classicalPublicKeyPem", "classicalPrivateKeyPem", "pqcPublicKeyHex", "pqcSecretSeedHex"]) {
+    if (typeof kp?.[k] !== "string") throw new Error(`ceremonyBundle.containerKeyPair.${k} is required`);
+  }
+  const json = JSON.stringify(
+    {
+      ceremony: bundle.ceremony,
+      containerKeyPair: bundle.containerKeyPair,
+      kdfCost: typeof bundle.kdfCost === "number" ? bundle.kdfCost : 1024
+    },
+    null,
+    2
+  );
+  if (json.includes(HEREDOC_MARK) || /^'@/m.test(json)) throw new Error("Ceremony bundle contains a reserved marker");
+  return json + "\\n";
+}
+
+const CEREMONY_PROVISION_JS = `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [repoDir, dnisDir, label, distributedId, bundleFile] = process.argv.slice(2);
+const cer = await import(pathToFileURL(join(repoDir, "dist/crypto/identity-ceremony.js")).href);
+const kpPath = join(dnisDir, "ceremony-keypair.json");
+const evPath = join(dnisDir, "ceremony-evidence.json");
+function writeSecure(path, obj) { writeFileSync(path, JSON.stringify(obj, null, 2) + String.fromCharCode(10), { mode: 0o600 }); }
+if (bundleFile && existsSync(bundleFile)) {
+  const b = JSON.parse(readFileSync(bundleFile, "utf8"));
+  if (b.ceremony?.distributedId !== distributedId) throw new Error("Ceremony bundle distributedId mismatch");
+  const check = cer.verifyBusyBoxPowCeremony(b.ceremony, undefined, b.kdfCost ?? 1024);
+  if (!check.valid) throw new Error("Ceremony bundle evidence invalid: " + check.reason);
+  writeSecure(kpPath, b.containerKeyPair);
+  writeSecure(evPath, { ceremony: b.ceremony, kdfCost: b.kdfCost ?? 1024 });
+  console.log("Persisted browser ceremony keypair and evidence for " + distributedId);
+} else if (existsSync(kpPath) && existsSync(evPath)) {
+  console.log("Existing ceremony keypair and evidence kept in " + dnisDir);
+} else {
+  const bhc = cer.createBrowserHandshakeCert();
+  const b = cer.runBusyBoxPowCeremony({ bhc: bhc.certificate, label });
+  writeSecure(kpPath, b.containerKeyPair);
+  writeSecure(evPath, { ceremony: b.ceremony, kdfCost: 1024 });
+  const paramsPath = join(dnisDir, "container-params.json");
+  let params = {};
+  try { params = JSON.parse(readFileSync(paramsPath, "utf8")); } catch {}
+  params.browserDistributedId = distributedId;
+  params.distributedId = b.ceremony.distributedId;
+  writeSecure(paramsPath, params);
+  console.log("Generated device ceremony identity " + b.ceremony.distributedId);
+  console.log("DNIS_EFFECTIVE_ID=" + b.ceremony.distributedId);
+}
+`.trim() + "\n";
 
 function containerParamsJson(n: Normalized): string {
   return (
@@ -488,6 +566,33 @@ function unixScript(n: Normalized): string {
     ...heredoc("params", containerParamsJson(n)),
     'mv "$TMPDIR_W/params" "$DNIS_DIR/container-params.json"',
     'chmod 600 "$DNIS_DIR/container-params.json"',
+    ...(n.ceremonyBundleJson
+      ? [
+          ...heredoc("cerbundle", n.ceremonyBundleJson),
+          'mv "$TMPDIR_W/cerbundle" "$DNIS_DIR/ceremony-bundle-input.json"',
+          'chmod 600 "$DNIS_DIR/ceremony-bundle-input.json"'
+        ]
+      : []),
+    ...heredoc("cerprov", CEREMONY_PROVISION_JS),
+    'mv "$TMPDIR_W/cerprov" "$DNIS_DIR/provision-ceremony.mjs"',
+    'CER_OUT="$(node "$DNIS_DIR/provision-ceremony.mjs" "$REPO_DIR" "$DNIS_DIR" "$LABEL" "$DISTRIBUTED_ID" "$DNIS_DIR/ceremony-bundle-input.json")"',
+    'printf "%s\n" "$CER_OUT"',
+    'EFFECTIVE_ID="$(printf "%s\n" "$CER_OUT" | sed -n \'s/^DNIS_EFFECTIVE_ID=//p\' | tail -n 1)"',
+    'if [ -n "$EFFECTIVE_ID" ]; then DISTRIBUTED_ID="$EFFECTIVE_ID"; fi',
+    'rm -f "$DNIS_DIR/ceremony-bundle-input.json"',
+    'chmod 600 "$DNIS_DIR/ceremony-keypair.json" "$DNIS_DIR/ceremony-evidence.json" 2>/dev/null || true',
+    "",
+    '# Peer exchange / LAN discovery bootstrap (DNIS_PEERS=comma-separated endpoints or signed dnis-peer:// cards)',
+    `DNIS_PEERS="\${DNIS_PEERS:-${n.peers.join(",")}}"`,
+    'export DNIS_PEERS',
+    `DNIS_LAN_DISCOVERY="\${DNIS_LAN_DISCOVERY:-${n.lanDiscovery ? "1" : "0"}}"`,
+    'export DNIS_LAN_DISCOVERY',
+    'PEER_ARGS=""',
+    'OLD_IFS="$IFS"; IFS=","',
+    'for p in $DNIS_PEERS; do [ -n "$p" ] && PEER_ARGS="$PEER_ARGS --peer $p"; done',
+    'IFS="$OLD_IFS"',
+    'LAN_ARGS=""',
+    'if [ "$DNIS_LAN_DISCOVERY" = "1" ]; then LAN_ARGS="--lan-discovery"; fi',
     "",
     'step "8/9 Starting the localhost 127.0.0.1:$PORT SSH listener"',
     "chmod +x ./scripts/elysium-local-sshd.sh 2>/dev/null || true",
@@ -498,7 +603,7 @@ function unixScript(n: Normalized): string {
     'elif node -e "const n=require(\'net\');const s=n.connect(Number(process.argv[1]),\'127.0.0.1\',()=>{s.end();process.exit(0)});s.on(\'error\',()=>process.exit(1));setTimeout(()=>process.exit(1),500);" "$GATEWAY_PORT" 2>/dev/null; then',
     '  echo "DNIS site daemon is already listening on 127.0.0.1:$GATEWAY_PORT."',
     "else",
-    '  nohup node "$REPO_DIR/dist/cli/dnis-termux.js" serve --label "$LABEL" --distributed-id "$DISTRIBUTED_ID" --site-dir "$SITE_DIR" --state-dir "$DNIS_DIR" --gateway-port "$GATEWAY_PORT" --peer-port "$PEER_PORT" > "$DNIS_DIR/site-daemon.log" 2>&1 </dev/null &',
+    '  nohup node "$REPO_DIR/dist/cli/dnis-termux.js" serve --label "$LABEL" --distributed-id "$DISTRIBUTED_ID" --site-dir "$SITE_DIR" --state-dir "$DNIS_DIR" --gateway-port "$GATEWAY_PORT" --peer-port "$PEER_PORT" --ceremony-keys "$DNIS_DIR/ceremony-keypair.json" $PEER_ARGS $LAN_ARGS > "$DNIS_DIR/site-daemon.log" 2>&1 </dev/null &',
     '  echo $! > "$DNIS_DIR/site-daemon.pid"',
     '  echo "Started DNIS site daemon (PID $(cat "$DNIS_DIR/site-daemon.pid")) on http://127.0.0.1:$GATEWAY_PORT/dnis/$DISTRIBUTED_ID/"',
     "fi",
@@ -648,6 +753,22 @@ function psScript(n: Normalized): string {
     '  Step "7/9 Writing the browser-prepared container parameters to $DnisDir\\container-params.json"',
     ...psHere("Params", containerParamsJson(n)),
     '  Write-UnixFile (Join-Path $DnisDir "container-params.json") $Params',
+    ...(n.ceremonyBundleJson
+      ? [
+          ...psHere("CerBundle", n.ceremonyBundleJson),
+          '  Write-UnixFile (Join-Path $DnisDir "ceremony-bundle-input.json") $CerBundle'
+        ]
+      : []),
+    ...psHere("CerProv", CEREMONY_PROVISION_JS),
+    '  Write-UnixFile (Join-Path $DnisDir "provision-ceremony.mjs") $CerProv',
+    '  $cerOut = & node (Join-Path $DnisDir "provision-ceremony.mjs") $RepoDir $DnisDir $Label $DistributedId (Join-Path $DnisDir "ceremony-bundle-input.json")',
+    '  if ($LASTEXITCODE -ne 0) { throw "Ceremony identity provisioning failed" }',
+    '  $cerOut | ForEach-Object { Write-Host $_ }',
+    '  $eff = $cerOut | Where-Object { $_ -like "DNIS_EFFECTIVE_ID=*" } | Select-Object -Last 1',
+    '  if ($eff) { $DistributedId = $eff.Substring("DNIS_EFFECTIVE_ID=".Length).Trim() }',
+    '  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $DnisDir "ceremony-bundle-input.json")',
+    `  if (-not $env:DNIS_PEERS) { $env:DNIS_PEERS = "${n.peers.join(",")}" }`,
+    `  if (-not $env:DNIS_LAN_DISCOVERY) { $env:DNIS_LAN_DISCOVERY = "${n.lanDiscovery ? "1" : "0"}" }`,
     "",
     '  Step "8/9 Starting the localhost 127.0.0.1:$Port SSH listener"',
     '  $sshdScript = Join-Path $RepoDir "scripts\\elysium-local-sshd.sh"',
@@ -688,7 +809,11 @@ function psScript(n: Normalized): string {
     '    Write-Host "DNIS site daemon is already listening on 127.0.0.1:$GatewayPort." -ForegroundColor Green',
     '  } else {',
     '    $daemonEntry = Join-Path $RepoDir "dist\cli\dnis-termux.js"',
-    '    $daemonProc = Start-Process -FilePath "node" -WindowStyle Hidden -PassThru -ArgumentList @($daemonEntry, "serve", "--label", $Label, "--distributed-id", $DistributedId, "--site-dir", $SiteDir, "--state-dir", $DnisDir, "--gateway-port", "$GatewayPort", "--peer-port", "$PeerPort")',
+    '    $PeerArgs = @()',
+    '    foreach ($p in ($env:DNIS_PEERS -split ",")) { if ($p.Trim()) { $PeerArgs += @("--peer", $p.Trim()) } }',
+    '    $LanArgs = @()',
+    '    if ($env:DNIS_LAN_DISCOVERY -eq "1") { $LanArgs = @("--lan-discovery") }',
+    '    $daemonProc = Start-Process -FilePath "node" -WindowStyle Hidden -PassThru -ArgumentList @($daemonEntry, "serve", "--label", $Label, "--distributed-id", $DistributedId, "--site-dir", $SiteDir, "--state-dir", $DnisDir, "--gateway-port", "$GatewayPort", "--peer-port", "$PeerPort", "--ceremony-keys", (Join-Path $DnisDir "ceremony-keypair.json")) + @($PeerArgs) + @($LanArgs)',
     '    Set-Content -Path (Join-Path $DnisDir "site-daemon.pid") -Value $daemonProc.Id',
     '    Write-Host "Started DNIS site daemon (PID $($daemonProc.Id)) on http://127.0.0.1:$GatewayPort/dnis/$DistributedId/" -ForegroundColor Green',
     '  }',

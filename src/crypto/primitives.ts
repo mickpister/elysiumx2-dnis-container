@@ -1,6 +1,8 @@
 import {
   createHash,
   createHmac,
+  createPrivateKey,
+  createPublicKey,
   generateKeyPairSync,
   randomBytes,
   scryptSync,
@@ -143,9 +145,15 @@ export function memoryHardKdf(
 }
 
 /**
- * Structured Post-Quantum Hybrid Envelope (Ed25519 + ML-DSA-65 / SLH-DSA-SHAKE-128s binding).
- * Uses real Node Ed25519 keys for classical signature verification plus deterministic
- * domain-separated SHA3-256 / SHAKE256 PQC transcript commitments for FIPS 204/205 hybrid envelopes.
+ * Structured Post-Quantum Hybrid Envelope (Ed25519 + real FIPS 204 ML-DSA-65).
+ * The classical Ed25519 signature and a real ML-DSA-65 signature are computed over the same
+ * domain-separated transcript; verification requires BOTH signatures to verify (fail-closed).
+ *
+ * Key encoding (kept in the existing field names for on-disk compatibility):
+ *  - pqcPublicKeyHex:    hex of the ML-DSA-65 public key SPKI DER (1974 bytes)
+ *  - pqcSecretSeedHex:   hex of the ML-DSA-65 private key PKCS#8 DER (54 bytes)
+ * Legacy identities whose pqc fields are public hash commitments (not real ML-DSA-65 keys)
+ * cannot sign or verify and are rejected fail-closed.
  */
 export interface HybridSigningKeyPair {
   suiteId: "0x0001-ed25519-mldsa65" | "0x0002-mldsa65-slhdsa";
@@ -158,8 +166,71 @@ export interface HybridSigningKeyPair {
 export interface HybridSignatureEnvelope {
   suiteId: HybridSigningKeyPair["suiteId"];
   classicalSigBase64: string;
-  pqcTranscriptTagHex: string;
+  /** Real ML-DSA-65 signature (3309 bytes) over the hybrid transcript, hex encoded. */
+  pqcSignatureHex: string;
   pqcPublicKeyHex: string;
+}
+
+export const ML_DSA_65_SIGNATURE_BYTES = 3309;
+export const ML_DSA_65_PUBLIC_KEY_SPKI_BYTES = 1974;
+
+const mlDsaPublicKeyCache = new Map<string, KeyObject | null>();
+const mlDsaPrivateKeyCache = new Map<string, KeyObject | null>();
+
+function isHexString(s: unknown): s is string {
+  return typeof s === "string" && s.length > 0 && s.length % 2 === 0 && /^[0-9a-f]+$/i.test(s);
+}
+
+/** Parse a real ML-DSA-65 public key from SPKI DER hex; returns null for anything else. */
+export function mlDsa65PublicKeyFromHex(hex: string): KeyObject | null {
+  if (!isHexString(hex) || hex.length !== ML_DSA_65_PUBLIC_KEY_SPKI_BYTES * 2) return null;
+  const key = hex.toLowerCase();
+  if (mlDsaPublicKeyCache.has(key)) return mlDsaPublicKeyCache.get(key) ?? null;
+  let parsed: KeyObject | null = null;
+  try {
+    const k = createPublicKey({ key: Buffer.from(key, "hex"), format: "der", type: "spki" });
+    if ((k.asymmetricKeyType as string | undefined) === "ml-dsa-65") parsed = k;
+  } catch {
+    parsed = null;
+  }
+  if (mlDsaPublicKeyCache.size > 4096) mlDsaPublicKeyCache.clear();
+  mlDsaPublicKeyCache.set(key, parsed);
+  return parsed;
+}
+
+function mlDsa65PrivateKeyFromHex(hex: string): KeyObject | null {
+  if (!isHexString(hex)) return null;
+  const key = hex.toLowerCase();
+  if (mlDsaPrivateKeyCache.has(key)) return mlDsaPrivateKeyCache.get(key) ?? null;
+  let parsed: KeyObject | null = null;
+  try {
+    const k = createPrivateKey({ key: Buffer.from(key, "hex"), format: "der", type: "pkcs8" });
+    if ((k.asymmetricKeyType as string | undefined) === "ml-dsa-65") parsed = k;
+  } catch {
+    parsed = null;
+  }
+  if (mlDsaPrivateKeyCache.size > 1024) mlDsaPrivateKeyCache.clear();
+  mlDsaPrivateKeyCache.set(key, parsed);
+  return parsed;
+}
+
+export function isRealMlDsa65PublicKey(hex: string | undefined): boolean {
+  return !!hex && mlDsa65PublicKeyFromHex(hex) !== null;
+}
+
+export function isRealMlDsa65KeyPair(
+  kp: Pick<HybridSigningKeyPair, "pqcPublicKeyHex" | "pqcSecretSeedHex"> | undefined
+): boolean {
+  if (!kp || !isRealMlDsa65PublicKey(kp.pqcPublicKeyHex)) return false;
+  const priv = mlDsa65PrivateKeyFromHex(kp.pqcSecretSeedHex);
+  if (!priv) return false;
+  try {
+    // Confirm the private key matches the declared public key.
+    const derived = createPublicKey(priv).export({ type: "spki", format: "der" }).toString("hex");
+    return constantTimeEqual(Buffer.from(derived, "hex"), Buffer.from(kp.pqcPublicKeyHex, "hex"));
+  } catch {
+    return false;
+  }
 }
 
 export function generateHybridSigningKeyPair(
@@ -168,15 +239,22 @@ export function generateHybridSigningKeyPair(
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const classicalPublicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
   const classicalPrivateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-  const pqcSecretSeed = randomBytes(48);
-  const pqcPublicKey = domainHash("ElysiumX2/PQC/ML-DSA-65/PK", suiteId, pqcSecretSeed, classicalPublicKeyPem);
+  const pqc = (generateKeyPairSync as unknown as (type: string) => { publicKey: KeyObject; privateKey: KeyObject })("ml-dsa-65");
   return {
     suiteId,
     classicalPublicKeyPem,
     classicalPrivateKeyPem,
-    pqcPublicKeyHex: pqcPublicKey.toString("hex"),
-    pqcSecretSeedHex: pqcSecretSeed.toString("hex")
+    pqcPublicKeyHex: pqc.publicKey.export({ type: "spki", format: "der" }).toString("hex"),
+    pqcSecretSeedHex: pqc.privateKey.export({ type: "pkcs8", format: "der" }).toString("hex")
   };
+}
+
+function hybridTranscript(suiteId: string, pqcPublicKeyHex: string, msgBuf: Buffer): Buffer {
+  return domainHash("ElysiumX2/HybridSig/v1", suiteId, pqcPublicKeyHex.toLowerCase(), msgBuf);
+}
+
+function pqcSignedMessage(transcript: Buffer, classicalSig: Buffer): Buffer {
+  return domainHash("ElysiumX2/HybridSig/ML-DSA-65/v2", transcript, classicalSig);
 }
 
 export function signHybrid(
@@ -184,24 +262,17 @@ export function signHybrid(
   keyPair: HybridSigningKeyPair
 ): HybridSignatureEnvelope {
   const msgBuf = typeof message === "string" ? Buffer.from(message, "utf8") : Buffer.from(message);
-  const transcript = domainHash(
-    "ElysiumX2/HybridSig/v1",
-    keyPair.suiteId,
-    keyPair.pqcPublicKeyHex,
-    msgBuf
-  );
+  const pqcPrivate = mlDsa65PrivateKeyFromHex(keyPair.pqcSecretSeedHex);
+  if (!pqcPrivate || !isRealMlDsa65KeyPair(keyPair)) {
+    throw new Error("Hybrid signing key does not contain a real ML-DSA-65 private key (fail-closed)");
+  }
+  const transcript = hybridTranscript(keyPair.suiteId, keyPair.pqcPublicKeyHex, msgBuf);
   const classicalSig = sign(null, transcript, keyPair.classicalPrivateKeyPem);
-  const pqcTag = domainHash(
-    "ElysiumX2/PQC/ML-DSA-65/SigTag",
-    keyPair.suiteId,
-    keyPair.pqcPublicKeyHex,
-    classicalSig,
-    transcript
-  );
+  const pqcSig = sign(null, pqcSignedMessage(transcript, classicalSig), pqcPrivate);
   return {
     suiteId: keyPair.suiteId,
     classicalSigBase64: classicalSig.toString("base64"),
-    pqcTranscriptTagHex: pqcTag.toString("hex"),
+    pqcSignatureHex: pqcSig.toString("hex"),
     pqcPublicKeyHex: keyPair.pqcPublicKeyHex
   };
 }
@@ -212,26 +283,24 @@ export function verifyHybrid(
   classicalPublicKeyPem: string | KeyObject,
   expectedPqcPublicKeyHex: string
 ): boolean {
-  if (!constantTimeEqual(Buffer.from(envelope.pqcPublicKeyHex, "hex"), Buffer.from(expectedPqcPublicKeyHex, "hex"))) {
+  try {
+    if (!envelope || typeof envelope !== "object") return false;
+    if (typeof envelope.pqcPublicKeyHex !== "string" || typeof envelope.pqcSignatureHex !== "string") return false;
+    if (typeof envelope.classicalSigBase64 !== "string") return false;
+    if (!isHexString(envelope.pqcPublicKeyHex) || !isHexString(expectedPqcPublicKeyHex)) return false;
+    if (!constantTimeEqual(Buffer.from(envelope.pqcPublicKeyHex, "hex"), Buffer.from(expectedPqcPublicKeyHex, "hex"))) {
+      return false;
+    }
+    const pqcPublic = mlDsa65PublicKeyFromHex(expectedPqcPublicKeyHex);
+    if (!pqcPublic) return false;
+    if (!isHexString(envelope.pqcSignatureHex) || envelope.pqcSignatureHex.length !== ML_DSA_65_SIGNATURE_BYTES * 2) return false;
+    const msgBuf = typeof message === "string" ? Buffer.from(message, "utf8") : Buffer.from(message);
+    const transcript = hybridTranscript(envelope.suiteId, expectedPqcPublicKeyHex, msgBuf);
+    const classicalSig = Buffer.from(envelope.classicalSigBase64, "base64");
+    if (classicalSig.length !== 64) return false;
+    if (!verify(null, transcript, classicalPublicKeyPem, classicalSig)) return false;
+    return verify(null, pqcSignedMessage(transcript, classicalSig), pqcPublic, Buffer.from(envelope.pqcSignatureHex, "hex"));
+  } catch {
     return false;
   }
-  const msgBuf = typeof message === "string" ? Buffer.from(message, "utf8") : Buffer.from(message);
-  const transcript = domainHash(
-    "ElysiumX2/HybridSig/v1",
-    envelope.suiteId,
-    expectedPqcPublicKeyHex,
-    msgBuf
-  );
-  const classicalSig = Buffer.from(envelope.classicalSigBase64, "base64");
-  const classicalOk = verify(null, transcript, classicalPublicKeyPem, classicalSig);
-  if (!classicalOk) return false;
-
-  const expectedPqcTag = domainHash(
-    "ElysiumX2/PQC/ML-DSA-65/SigTag",
-    envelope.suiteId,
-    expectedPqcPublicKeyHex,
-    classicalSig,
-    transcript
-  );
-  return constantTimeEqual(Buffer.from(envelope.pqcTranscriptTagHex, "hex"), expectedPqcTag);
 }

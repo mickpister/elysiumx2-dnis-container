@@ -21,6 +21,7 @@ import {
   isMlKem768Available,
   isRealMlKem768PublicKey
 } from "../src/transport/hybrid-kem.js";
+import { createSiteDaemonIdentity, createCeremonyDelegation } from "../src/transport/site-daemon.js";
 import { createGarlicHopIdentity, bundleAndEncryptGarlic, peelAndDecryptGarlic } from "../src/transport/garlic.js";
 import { generateHybridSigningKeyPair } from "../src/crypto/primitives.js";
 import { runBusyBoxPowCeremony, createBrowserHandshakeCert } from "../src/crypto/identity-ceremony.js";
@@ -60,15 +61,30 @@ async function node(opts: ConstructorParameters<typeof DnisSiteDaemon>[0]): Prom
 describe("DNIS ZK gossip, containerization verification & default network page", () => {
   it("(a) unified wizard ceremony identity from container-params.json is served and fetched by a second node", async () => {
     const dirA = tmp("dnis-wiz-a-");
+    const identA = createSiteDaemonIdentity("wizardnode");
+    const daemonKeysA = {
+      identity: identA,
+      classicalPublicKeyPem: identA.signingKeys.classicalPublicKeyPem,
+      pqcPublicKeyHex: identA.signingKeys.pqcPublicKeyHex
+    };
     const bhc = createBrowserHandshakeCert();
     const ceremony = runBusyBoxPowCeremony({ bhc: bhc.certificate, label: "wizardnode", powDifficultyBits: 4, kdfCost: 64 });
     const canonical = ceremony.ceremony.distributedId;
     writeFileSync(join(dirA, "container-params.json"), JSON.stringify({ label: "wizardnode", distributedId: canonical }));
+    // Real ceremony-signed delegation authorizing node A's own daemon key for the canonical ceremony address.
+    const delegation = createCeremonyDelegation({
+      ceremony: ceremony.ceremony,
+      ceremonyKeyPair: ceremony.containerKeyPair,
+      daemonClassicalPublicKeyPem: daemonKeysA.classicalPublicKeyPem,
+      daemonPqcPublicKeyHex: daemonKeysA.pqcPublicKeyHex,
+      kdfCost: 64
+    });
+    writeFileSync(join(dirA, "ceremony-delegation.json"), JSON.stringify(delegation));
     mkdirSync(join(dirA, "www"), { recursive: true });
     writeFileSync(join(dirA, "www", "index.html"), `<html><body><h1>Wizard site ${canonical}</h1><a href="/about.html">about</a></body></html>`);
     writeFileSync(join(dirA, "www", "about.html"), "<html><body>About page</body></html>");
 
-    const a = await node({ stateDir: dirA, siteDir: join(dirA, "www") });
+    const a = await node({ stateDir: dirA, siteDir: join(dirA, "www"), identity: daemonKeysA.identity });
     expect(a.localAddress).toBe(canonical);
     const selfA = await call(`${a.gatewayBaseUrl}/dnis/${canonical}/`);
     expect(selfA.statusCode).toBe(200);
@@ -96,6 +112,7 @@ describe("DNIS ZK gossip, containerization verification & default network page",
     const bhc = createBrowserHandshakeCert();
     const ceremony = runBusyBoxPowCeremony({ bhc: bhc.certificate, label: "cerkey", powDifficultyBits: 4, kdfCost: 64 });
     writeFileSync(join(dir, "ceremony-keypair.json"), JSON.stringify(ceremony.containerKeyPair));
+    writeFileSync(join(dir, "ceremony-evidence.json"), JSON.stringify({ ceremony: ceremony.ceremony, kdfCost: 64 }));
     writeFileSync(join(dir, "container-params.json"), JSON.stringify({ distributedId: ceremony.ceremony.distributedId }));
     const a = await node({ stateDir: dir });
     expect(a.localAddress).toBe(ceremony.ceremony.distributedId);
@@ -134,8 +151,10 @@ describe("DNIS ZK gossip, containerization verification & default network page",
     expect(table.some((e) => e.canonicalAddress === a.localAddress && e.service === "site" && e.zkOnline)).toBe(true);
     for (const e of table) expect(e.endpoint).not.toBe("http://");
 
-    const card = buildPeerCardUri(a.peerEndpointUrl, a.localAddress);
-    expect(parsePeerCardUri(card)).toEqual({ endpoint: a.peerEndpointUrl, address: a.localAddress });
+    const card = a.buildSignedPeerCard();
+    expect(parsePeerCardUri(card)).toMatchObject({ endpoint: a.peerEndpointUrl, address: a.localAddress, signed: true });
+    // Unsigned legacy cards are rejected.
+    expect(parsePeerCardUri(buildPeerCardUri(a.peerEndpointUrl, a.localAddress))).toBeNull();
   }, 60000);
 
   it("(c) ZK liveness proof verification and zkDiscoverable=false suppression", async () => {
@@ -155,7 +174,8 @@ describe("DNIS ZK gossip, containerization verification & default network page",
     expect(lease.nodeInfo.zkLiveness).toBeDefined();
 
     // A relay that learned the hidden node directly must not propagate it network-wide
-    const relay = await node({ label: "relay", peers: [hidden.peerEndpointUrl] });
+    // Direct explicit invite: the hidden node hands out a signed invite card carrying its invite token.
+    const relay = await node({ label: "relay", peers: [hidden.buildSignedPeerCard()] });
     expect(relay.getKnownPeers()).toContain(hidden.localAddress);
     const relayDir = relay.buildLeaseDirectory();
     expect(relayDir.knownPeers.map((p) => p.record.nodeInfo.distributedId)).not.toContain(hidden.localAddress);
